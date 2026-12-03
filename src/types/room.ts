@@ -1,0 +1,224 @@
+export type WatchPartyPrivacy = 'public' | 'private';
+export type WatchPartyStatus = 'SCHEDULED' | 'OPEN' | 'LIVE' | 'LOCKED' | 'ENDED' | 'CANCELLED';
+export type UltraAgeBand = 'G' | '7+' | '13+' | '16+' | '18+';
+
+export interface WatchPartyContentSummary {
+  id: number;
+  tmdbId: number;
+  type: 'movie' | 'tv';
+  title: string;
+  posterPath: string | null;
+  backdropPath: string | null;
+  overview?: string;
+  releaseDate?: string;
+  year?: number;
+  rating?: number;
+  certification?: string;
+}
+
+export interface WatchPartyPermissions {
+  globalMicAllowed: boolean;
+  globalCameraAllowed: boolean;
+  hostApprovalRequired: boolean;
+  followersCanControlPlayback: boolean;
+}
+
+export interface WatchPartyPlaybackState {
+  playing: boolean;
+  currentTime: number;
+  duration: number;
+  playbackRate: number;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  updatedAt: number;
+  serverUpdatedAt: number;
+  updatedBy: string;
+  updatedById: string;
+  revision: number;
+  commandId: string;
+  providerId: 'vidzen' | 'moviesapi';
+  selectedServer: 'vidzen' | 'moviesapi';
+}
+
+export interface WatchPartyChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar?: string;
+  isHost: boolean;
+  isCoHost?: boolean;
+  isGuest?: boolean;
+  message: string;
+  isSpoiler?: boolean;
+  createdAt: string;
+}
+
+export interface WatchPartyActivityLog {
+  id: string;
+  text: string;
+  timestamp: string;
+  type: 'join' | 'leave' | 'playback' | 'status' | 'permission' | 'system';
+}
+
+export interface WatchPartyQueueItem {
+  id: string;
+  contentId: string;
+  tmdbId: number;
+  title: string;
+  posterPath?: string | null;
+  backdropPath?: string | null;
+  type: 'movie' | 'tv';
+  year?: number;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  suggestedBy: string;
+  suggestedById: string;
+  votes: string[];
+  createdAt: string;
+}
+
+export interface WatchPartyParticipantRecord {
+  id: string;
+  profileId: string;
+  supabaseUserId?: string;
+  isGuest: boolean;
+  name: string;
+  avatar?: string;
+  role: 'host' | 'cohost' | 'participant';
+  isHost: boolean;
+  isCoHost?: boolean;
+  joinedAt: string;
+  lastSeenAt: number;
+  socketId?: string | null;
+  status: 'connected' | 'waiting_approval' | 'reconnecting' | 'out_of_sync';
+  isMuted: boolean;
+  isCameraOn: boolean;
+  isSpeaking: boolean;
+  micAllowedByHost: boolean;
+  cameraAllowedByHost: boolean;
+  currentPlaybackTime?: number;
+  maxAgeBand?: UltraAgeBand;
+  ratingRegion?: string;
+}
+
+export interface WatchPartySettings {
+  allowLateJoin: boolean;
+  lockWhenStarted: boolean;
+  voiceAvailable: boolean;
+  videoAvailable: boolean;
+  chatAvailable: boolean;
+  publicDiscovery: boolean;
+  customCode: string;
+  customLink: string;
+  defaultServer: 'vidzen' | 'moviesapi';
+  permissions: WatchPartyPermissions;
+  maxParticipants: number;
+  hasPassword?: boolean;
+  effectiveMaxAgeBand?: UltraAgeBand;
+  queue: WatchPartyQueueItem[];
+}
+
+export interface WatchPartyRoomInternal {
+  id: string;
+  roomCode: string;
+  partyName: string;
+  hostId: string;
+  hostProfileId: string;
+  hostName: string;
+  hostAvatar?: string;
+  content: WatchPartyContentSummary;
+  privacy: WatchPartyPrivacy;
+  status: WatchPartyStatus;
+  passwordHash?: string | null;
+  effectiveMaxAgeBand?: UltraAgeBand;
+  scheduledTime?: string | null;
+  startedAt?: string | null;
+  lockedAt?: string | null;
+  endedAt?: string | null;
+  settings: WatchPartySettings;
+  participants: WatchPartyParticipantRecord[];
+  waitingRoom: WatchPartyParticipantRecord[];
+  bannedIds: string[];
+  playbackState: WatchPartyPlaybackState;
+  chat: WatchPartyChatMessage[];
+  activityLog: WatchPartyActivityLog[];
+  selectedServer: 'vidzen' | 'moviesapi';
+  createdAt: string;
+  updatedAt: string;
+  lastActivityAt: number;
+  emptySince?: number | null;
+  expiresAt: number;
+}
+
+export interface WatchPartyPublicSummary {
+  id: string;
+  roomCode: string;
+  customCode: string;
+  customLink: string;
+  partyName: string;
+  hostName: string;
+  hostAvatar?: string;
+  content: WatchPartyContentSummary;
+  privacy: WatchPartyPrivacy;
+  status: WatchPartyStatus;
+  hasPassword: boolean;
+  participantCount: number;
+  maxParticipants: number;
+  selectedServer: 'vidzen' | 'moviesapi';
+  effectiveMaxAgeBand?: UltraAgeBand;
+  playbackState: {
+    playing: boolean;
+    seasonNumber?: number;
+    episodeNumber?: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WatchPartyRoomSnapshot {
+  id: string;
+  roomCode: string;
+  partyName: string;
+  hostId: string;
+  hostProfileId: string;
+  hostName: string;
+  hostAvatar?: string;
+  content: WatchPartyContentSummary;
+  privacy: WatchPartyPrivacy;
+  status: WatchPartyStatus;
+  hasPassword: boolean;
+  effectiveMaxAgeBand?: UltraAgeBand;
+  scheduledTime?: string | null;
+  startedAt?: string | null;
+  lockedAt?: string | null;
+  endedAt?: string | null;
+  settings: WatchPartySettings;
+  participants: WatchPartyParticipantRecord[];
+  waitingRoom: WatchPartyParticipantRecord[];
+  playbackState: WatchPartyPlaybackState;
+  chat: WatchPartyChatMessage[];
+  activityLog: WatchPartyActivityLog[];
+  customLink: string;
+  customCode: string;
+  selectedServer: 'vidzen' | 'moviesapi';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderCapability {
+  id: string;
+  name: string;
+  baseUrl: string;
+  supportsWatchPartySync: boolean;
+  supportsPlayPause: boolean;
+  supportsSeek: boolean;
+  supportsTimeUpdates: boolean;
+  supportsDuration: boolean;
+  supportsEpisodeTransitions: boolean;
+  supportsPlayerCommands: boolean;
+  verificationStatus:
+    | 'adapter_implemented_external_unverified'
+    | 'continue_watching_only_not_watch_party_verified'
+    | 'unsupported_for_watch_party';
+  notes: string;
+}
