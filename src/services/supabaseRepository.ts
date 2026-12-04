@@ -63,14 +63,18 @@ function toDatabaseRoomStatus(status: WatchPartyRoomInternal['status']): 'active
 }
 
 /** Restore the application state after reading a persisted room row. */
-function fromDatabaseRoomStatus(raw: unknown, lockedAt?: string | null): WatchPartyRoomInternal['status'] {
+function fromDatabaseRoomStatus(
+  raw: unknown,
+  lockedAt?: string | null,
+  startedAt?: string | null
+): WatchPartyRoomInternal['status'] {
   switch (String(raw || '').toLowerCase()) {
     case 'ended':
       return 'ENDED';
     case 'scheduled':
       return 'SCHEDULED';
     case 'active':
-      return lockedAt ? 'LOCKED' : 'OPEN';
+      return lockedAt ? 'LOCKED' : startedAt ? 'LIVE' : 'OPEN';
     default:
       return 'OPEN';
   }
@@ -1116,7 +1120,7 @@ export class SupabaseWatchPartyRepository {
       hostIsGuest: Boolean(row.host_is_guest ?? !isValidUuid(row.host_id)),
       content,
       privacy: row.is_private === false ? 'public' : 'private',
-      status: fromDatabaseRoomStatus(row.status, row.locked_at),
+      status: fromDatabaseRoomStatus(row.status, row.locked_at, row.started_at),
       passwordHash: row.password_hash || null,
       effectiveMaxAgeBand: normalizeAgeBand(row.effective_max_age_band),
       scheduledTime: row.scheduled_time || null,
