@@ -41,7 +41,7 @@ ALTER TABLE public.watch_parties
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_watch_parties_active_room_code
   ON public.watch_parties (UPPER(room_code))
-  WHERE room_code IS NOT NULL AND COALESCE(status, 'OPEN') NOT IN ('ENDED', 'CANCELLED');
+  WHERE room_code IS NOT NULL AND COALESCE(status, 'active') <> 'ended';
 
 CREATE INDEX IF NOT EXISTS idx_watch_parties_directory
   ON public.watch_parties (is_private, status, updated_at DESC);
@@ -391,7 +391,7 @@ BEGIN
     p_media_id,
     p_media_type,
     COALESCE(p_is_private, TRUE),
-    COALESCE(p_status, 'OPEN'),
+    COALESCE(p_status, 'active'),
     GREATEST(2, LEAST(50, COALESCE(p_max_participants, 12))),
     p_password_hash,
     COALESCE(p_selected_server, 'vidzen'),
@@ -574,7 +574,7 @@ END $$;
 CREATE POLICY "wp_parties_select" ON public.watch_parties
   FOR SELECT
   USING (
-    (is_private = FALSE AND COALESCE(status, 'OPEN') NOT IN ('ENDED', 'CANCELLED'))
+    (is_private = FALSE AND COALESCE(status, 'active') <> 'ended')
     OR (auth.uid() IS NOT NULL AND host_id = auth.uid())
     OR (public.wp_is_party_member(id) AND NOT public.wp_is_party_banned(id))
     OR public.wp_is_admin()
