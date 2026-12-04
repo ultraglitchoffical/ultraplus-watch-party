@@ -47,6 +47,35 @@ function normalizeAgeBand(raw: unknown): WatchPartyParticipantRecord['maxAgeBand
   return undefined;
 }
 
+/** Translate application room states to the lowercase values enforced by Supabase. */
+function toDatabaseRoomStatus(status: WatchPartyRoomInternal['status']): 'active' | 'ended' | 'scheduled' {
+  switch (status) {
+    case 'ENDED':
+    case 'CANCELLED':
+      return 'ended';
+    case 'SCHEDULED':
+      return 'scheduled';
+    case 'OPEN':
+    case 'LOCKED':
+    default:
+      return 'active';
+  }
+}
+
+/** Restore the application state after reading a persisted room row. */
+function fromDatabaseRoomStatus(raw: unknown, lockedAt?: string | null): WatchPartyRoomInternal['status'] {
+  switch (String(raw || '').toLowerCase()) {
+    case 'ended':
+      return 'ENDED';
+    case 'scheduled':
+      return 'SCHEDULED';
+    case 'active':
+      return lockedAt ? 'LOCKED' : 'OPEN';
+    default:
+      return 'OPEN';
+  }
+}
+
 function mapDbMessageRow(row: any): WatchPartyChatMessage {
   const senderParticipantId =
     typeof row.participant_id === 'string' && row.participant_id.trim()
@@ -245,7 +274,7 @@ export class SupabaseWatchPartyRepository {
         p_media_id: String(room.content.tmdbId || room.content.id),
         p_media_type: room.content.type,
         p_is_private: room.privacy === 'private',
-        p_status: room.status,
+        p_status: toDatabaseRoomStatus(room.status),
         p_max_participants: room.settings.maxParticipants,
         p_password_hash: room.passwordHash || null,
         p_selected_server: room.selectedServer,
@@ -301,7 +330,7 @@ export class SupabaseWatchPartyRepository {
       media_id: String(room.content.tmdbId || room.content.id),
       media_type: room.content.type,
       is_private: room.privacy === 'private',
-      status: room.status,
+      status: toDatabaseRoomStatus(room.status),
       max_participants: room.settings.maxParticipants,
       password_hash: room.passwordHash || null,
       selected_server: room.selectedServer,
@@ -398,7 +427,7 @@ export class SupabaseWatchPartyRepository {
         media_id: String(room.content.tmdbId || room.content.id),
         media_type: room.content.type,
         is_private: room.privacy === 'private',
-        status: room.status,
+        status: toDatabaseRoomStatus(room.status),
         max_participants: room.settings.maxParticipants,
         selected_server: room.selectedServer,
         effective_max_age_band: room.effectiveMaxAgeBand || null,
@@ -985,7 +1014,7 @@ export class SupabaseWatchPartyRepository {
       .from('watch_parties')
       .select('*')
       .eq('is_private', false)
-      .not('status', 'in', '("ENDED","CANCELLED")')
+      .in('status', ['active', 'scheduled'])
       .order('updated_at', { ascending: false })
       .limit(40);
 
@@ -1087,7 +1116,7 @@ export class SupabaseWatchPartyRepository {
       hostIsGuest: Boolean(row.host_is_guest ?? !isValidUuid(row.host_id)),
       content,
       privacy: row.is_private === false ? 'public' : 'private',
-      status: (row.status || 'OPEN') as WatchPartyRoomInternal['status'],
+      status: fromDatabaseRoomStatus(row.status, row.locked_at),
       passwordHash: row.password_hash || null,
       effectiveMaxAgeBand: normalizeAgeBand(row.effective_max_age_band),
       scheduledTime: row.scheduled_time || null,
