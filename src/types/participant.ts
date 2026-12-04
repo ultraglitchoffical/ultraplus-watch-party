@@ -6,6 +6,7 @@ export interface AuthenticatedMemberContext {
   userId: string;
   email?: string;
   name?: string;
+  role?: string;
 }
 
 export interface RoomSessionTokenPayload {
@@ -23,6 +24,7 @@ export interface RoomSessionTokenPayload {
 
 export interface CreateRoomInput {
   partyName?: string;
+  description?: string;
   content: {
     id?: number;
     tmdbId: number;
@@ -65,6 +67,7 @@ export interface JoinRoomInput {
   avatar?: string;
   isGuest?: boolean;
   password?: string;
+  inviteToken?: string;
   maxAgeBand?: UltraAgeBand;
   ratingRegion?: string;
 }

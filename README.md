@@ -2,7 +2,7 @@
 
 Independent **Node.js + TypeScript + Express + Socket.IO** backend for ULTRA+ Watch Party rooms, synchronized playback coordination, real-time chat, shared queue voting, waiting-room moderation, and WebRTC voice/video mesh signaling.
 
-Designed for standalone deployment on **Railway** (`https://railway.com/`) with **zero mandatory Supabase SQL dependency**. Both authenticated ULTRA+ members and logged-out guests can create rooms, join rooms, chat, vote on queue items, sync playback, and use WebRTC audio/video.
+Designed for standalone deployment on **Railway** (`https://railway.com/`) with optional **Supabase PostgreSQL persistence + ES256 JWKS authentication**, while still allowing guest access and memory/Redis fallback if DB credentials are omitted. Both authenticated ULTRA+ members and logged-out guests can create rooms, join rooms, chat, vote on queue items, sync playback, and use WebRTC audio/video.
 
 ---
 
@@ -12,13 +12,13 @@ Designed for standalone deployment on **Railway** (`https://railway.com/`) with 
 +--------------------------+        HTTPS REST + Socket.IO        +-----------------------------------+
 |  ULTRA+ React Frontend   | <----------------------------------> |  ultra-watch-party-server         |
 |  - CreateWatchPartyPage  |   - /api/rooms (create/join/preview) |  - Express + Socket.IO            |
-|  - WatchPartyPage        |   - /api/ice-servers (STUN + TURN)   |  - HMAC room tokens (wp_tok_v1)   |
-|  - WatchPartyWebRTC      |   - playback/chat/queue/webrtc rooms |  - InMemoryStore or RedisStore    |
+|  - WatchPartyPage        |   - /api/ice-servers (STUN + TURN)   |  - Supabase JWKS (ES256) + HMAC   |
+|  - WatchPartyWebRTC      |   - playback/chat/queue/webrtc rooms |  - Supabase Postgres + Memory/Redis|
 +--------------------------+                                      +-----------------------------------+
              ^                                                                      |
              |                     WebRTC P2P Mesh (Media)                          v (optional)
-             +--------> Participant B Audio/Video Streams <-----------+   Railway Redis Add-on
-                                                                          (@socket.io/redis-adapter)
+             +--------> Participant B Audio/Video Streams <-----------+   Supabase PostgreSQL (7 tables)
+                                                                          & Railway Redis Add-on
 ```
 
 ### Provider Sync Registry Honesty
@@ -72,7 +72,10 @@ npm --prefix ultra-watch-party-server test
 | `FRONTEND_ORIGINS` | **Recommended in production** | `https://ultraplus.ai.studio` (in prod) | Comma-separated allowed CORS origins (supports wildcard subdomains like `https://*.run.app`) |
 | `ROOM_TOKEN_SECRET` | **Yes in production** | Ephemeral random in dev | Strong 32+ char secret for HMAC-SHA256 room session tokens (`wp_tok_v1`) |
 | `REDIS_URL` | Optional (multi-instance) | *(empty)* | `redis://` or `rediss://` URL for shared room state & `@socket.io/redis-adapter` |
-| `SUPABASE_JWT_SECRET` | Optional | *(empty)* | Enables optional verification of ULTRA+ member JWTs without querying Supabase SQL |
+| `SUPABASE_URL` | **Required for DB/Auth** | *(empty)* | Supabase project URL (e.g. `https://<ref>.supabase.co`) |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Required for DB** (server-only) | *(empty)* | Supabase `service_role` key for persistent 7-table storage & RLS bypass — **never expose to frontend** |
+| `SUPABASE_JWKS_URL` | Optional | `${SUPABASE_URL}/auth/v1/.well-known/jwks.json` | Asymmetric ES256/RS256 JWKS endpoint for verifying ULTRA+ member JWTs |
+| `SUPABASE_JWT_SECRET` | Optional (legacy) | *(empty)* | Legacy HS256 JWT secret fallback (newer Supabase projects use ES256 JWKS) |
 | `STUN_URLS` | Optional | Google public STUN | Comma-separated STUN ICE server URLs |
 | `TURN_URLS` | Optional | *(empty)* | Comma-separated TURN server URLs for strict NAT / mobile networks |
 | `TURN_USERNAME` | Optional | *(empty)* | Static TURN username (if not using ephemeral coturn REST secret) |
@@ -97,17 +100,21 @@ npm --prefix ultra-watch-party-server test
      ultra-watch-party-server
      ```
 
-2. **Set Required Production Variables**
-   In Railway **Variables**, add:
-   - `NODE_ENV=production`
-   - `ROOM_TOKEN_SECRET=<generate any random 32+ character string>`
-   - `FRONTEND_ORIGINS=https://ultraplus.ai.studio,https://*.run.app` *(replace or append any custom domain or AI Studio preview origin you use)*
-   - *(Optional)* `REDIS_URL=${{Redis.REDIS_URL}}` if you attach Railway's Redis plugin for multi-replica scaling.
-   - *(Optional)* `TURN_URLS` + `TURN_SHARED_SECRET` (or `TURN_USERNAME` / `TURN_CREDENTIAL`) if you provision a TURN relay.
+2. **Apply Database Migration & Set Production Variables**
+   - First run `supabase/migrations/2026_watch_party_supabase_integration.sql` in your Supabase SQL Editor so the 7 Watch Party tables, UUID/guest columns, `create_watch_party_with_host` RPC, and non-recursive RLS policies are applied.
+   - In Railway **Variables**, add:
+     - `NODE_ENV=production`
+     - `ROOM_TOKEN_SECRET=<generate any random 32+ character string>`
+     - `FRONTEND_ORIGINS=https://ultraplus.ai.studio,https://*.run.app` *(replace or append any custom domain or AI Studio preview origin you use)*
+     - `SUPABASE_URL=https://<your-project>.supabase.co`
+     - `SUPABASE_SERVICE_ROLE_KEY=<your-supabase-service-role-key>` *(server-side only — never put in root Vite env)*
+     - *(Optional)* `SUPABASE_JWKS_URL=https://<your-project>.supabase.co/auth/v1/.well-known/jwks.json`
+     - *(Optional)* `REDIS_URL=${{Redis.REDIS_URL}}` if you attach Railway's Redis plugin for multi-replica scaling.
+     - *(Optional)* `TURN_URLS` + `TURN_SHARED_SECRET` (or `TURN_USERNAME` / `TURN_CREDENTIAL`) if you provision a TURN relay.
 
 3. **Generate Public Domain**
    - In **Service Settings → Networking**, click **Generate Domain** to get `https://<your-service>.up.railway.app` (or attach a custom domain).
-   - Visit `https://<your-service>.up.railway.app/health` and confirm it returns `{"status":"ok",...}`.
+   - Visit `https://<your-service>.up.railway.app/health` and confirm it returns `{"status":"ok","supabasePersistence":{"enabled":true,"mode":"supabase_postgres"},...}`.
 
 4. **Connect the ULTRA+ Frontend**
    - Set `VITE_WATCH_PARTY_SERVER_URL=https://<your-service>.up.railway.app` in your ULTRA+ frontend build/deployment environment (or paste it into the **Endpoint** dialog on `/#/party`) and republish/redeploy the frontend.

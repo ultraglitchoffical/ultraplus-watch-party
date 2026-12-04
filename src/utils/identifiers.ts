@@ -1,9 +1,21 @@
 import crypto from 'node:crypto';
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+export function generateUuid(): string {
+  return crypto.randomUUID();
+}
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+/**
+ * Room ID uses a real PostgreSQL UUID so watch_parties.id and foreign keys never hit 22P02 UUID syntax errors.
+ */
 export function generateRoomId(): string {
-  return `wp_${crypto.randomBytes(8).toString('hex')}`;
+  return crypto.randomUUID();
 }
 
 export function generateParticipantId(isGuest: boolean): string {
@@ -22,6 +34,14 @@ export function generateRoomCode(length = 6): string {
 
 export function generateEntityId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function generateInviteToken(): string {
+  return `wpi_${crypto.randomBytes(18).toString('base64url')}`;
+}
+
+export function hashOpaqueToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 export function hashRoomPassword(password: string): string {

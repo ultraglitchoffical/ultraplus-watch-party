@@ -19,6 +19,8 @@ export interface ServerEnvironment {
   usedEphemeralTokenSecret: boolean;
   redisUrl: string;
   supabaseUrl: string;
+  supabaseServiceRoleKey: string;
+  supabaseJwksUrl: string;
   supabaseJwtSecret: string;
   stunUrls: string[];
   turnUrls: string[];
@@ -80,6 +82,23 @@ export function getEnvironment(forceRefresh = false): ServerEnvironment {
     );
   }
 
+  const supabaseUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const supabaseServiceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const supabaseJwksUrl =
+    (process.env.SUPABASE_JWKS_URL || '').trim() ||
+    (supabaseUrl ? `${supabaseUrl}/auth/v1/.well-known/jwks.json` : '');
+  const supabaseJwtSecret = (process.env.SUPABASE_JWT_SECRET || '').trim();
+
+  if (supabaseUrl && !supabaseServiceRoleKey) {
+    console.warn(
+      '[ultra-watch-party-server] SUPABASE_URL is set without SUPABASE_SERVICE_ROLE_KEY. Database persistence and profile verification are running in degraded in-memory/Redis-only mode.'
+    );
+  } else if (!supabaseUrl && supabaseServiceRoleKey) {
+    console.warn(
+      '[ultra-watch-party-server] SUPABASE_SERVICE_ROLE_KEY is set without SUPABASE_URL. Set SUPABASE_URL in Railway variables to activate PostgreSQL persistence.'
+    );
+  }
+
   const stunUrls = parseList(process.env.STUN_URLS);
   const resolvedStunUrls =
     stunUrls.length > 0
@@ -95,8 +114,10 @@ export function getEnvironment(forceRefresh = false): ServerEnvironment {
     roomTokenSecret,
     usedEphemeralTokenSecret,
     redisUrl: (process.env.REDIS_URL || '').trim(),
-    supabaseUrl: (process.env.SUPABASE_URL || '').trim(),
-    supabaseJwtSecret: (process.env.SUPABASE_JWT_SECRET || '').trim(),
+    supabaseUrl,
+    supabaseServiceRoleKey,
+    supabaseJwksUrl,
+    supabaseJwtSecret,
     stunUrls: resolvedStunUrls,
     turnUrls: parseList(process.env.TURN_URLS),
     turnUsername: (process.env.TURN_USERNAME || '').trim(),

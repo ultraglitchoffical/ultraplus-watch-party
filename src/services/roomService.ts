@@ -7,10 +7,12 @@ import {
 } from '../types/participant.js';
 import {
   WatchPartyChatMessage,
+  WatchPartyInvitationSummary,
   WatchPartyParticipantRecord,
   WatchPartyPermissions,
   WatchPartyPublicSummary,
   WatchPartyQueueItem,
+  WatchPartyReportSummary,
   WatchPartyRoomInternal,
   WatchPartyRoomSnapshot
 } from '../types/room.js';
@@ -20,7 +22,9 @@ import {
   generateParticipantId,
   generateRoomCode,
   generateRoomId,
+  generateUuid,
   hashRoomPassword,
+  isValidUuid,
   verifyRoomPassword
 } from '../utils/identifiers.js';
 import {
@@ -31,6 +35,7 @@ import {
   sanitizeText
 } from '../utils/validation.js';
 import { IRoomStore } from './roomStore.js';
+import { SupabaseWatchPartyRepository, supabaseWatchPartyRepository } from './supabaseRepository.js';
 import { issueRoomSessionToken } from './tokenService.js';
 
 export type RoomServiceEventListener = {
@@ -49,9 +54,13 @@ export type RoomServiceEventListener = {
 export class RoomService {
   private hostGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private participantGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private lastPlaybackPersistAt: Map<string, number> = new Map();
   private listeners: RoomServiceEventListener = {};
 
-  constructor(private readonly store: IRoomStore) {}
+  constructor(
+    private readonly store: IRoomStore,
+    private readonly repository: SupabaseWatchPartyRepository = supabaseWatchPartyRepository
+  ) {}
 
   setEventListeners(listeners: RoomServiceEventListener): void {
     this.listeners = listeners;
@@ -64,13 +73,27 @@ export class RoomService {
     this.participantGraceTimers.clear();
   }
 
+  /**
+   * Resolves a room from active memory/Redis store, transparently rehydrating from Supabase PostgreSQL on cache miss.
+   */
+  async getRoomOrLoad(codeOrId: string): Promise<WatchPartyRoomInternal | null> {
+    const cached = await this.store.getByCodeOrId(codeOrId);
+    if (cached) return cached;
+
+    if (!this.repository.isEnabled()) return null;
+    const loaded = await this.repository.loadRoomByCodeOrId(codeOrId);
+    if (!loaded) return null;
+
+    await this.store.save(loaded);
+    return loaded;
+  }
+
   toSnapshot(room: WatchPartyRoomInternal): WatchPartyRoomSnapshot {
-    const publicHostId = room.hostId;
     return {
       id: room.id,
       roomCode: room.roomCode,
       partyName: room.partyName,
-      hostId: publicHostId,
+      hostId: room.hostId,
       hostProfileId: room.hostProfileId,
       hostName: room.hostName,
       hostAvatar: room.hostAvatar,
@@ -94,7 +117,9 @@ export class RoomService {
         ...rest
       })),
       playbackState: { ...room.playbackState },
-      chat: room.chat.slice(-100),
+      chat: room.chat.slice(-100).map(({ senderSupabaseUserId: _suid, senderProfileId: _spid, ...msg }) => ({
+        ...msg
+      })),
       activityLog: room.activityLog.slice(-50),
       customLink: room.settings.customLink,
       customCode: room.roomCode,
@@ -132,8 +157,24 @@ export class RoomService {
   }
 
   async listPublicRooms(): Promise<WatchPartyPublicSummary[]> {
-    const rooms = await this.store.listPublic();
-    return rooms
+    const storeRooms = await this.store.listPublic();
+    const byId = new Map<string, WatchPartyRoomInternal>();
+    for (const r of storeRooms) {
+      byId.set(r.id, r);
+    }
+
+    if (this.repository.isEnabled()) {
+      const dbRooms = await this.repository.listActivePublicRooms();
+      for (const r of dbRooms) {
+        if (!byId.has(r.id)) {
+          byId.set(r.id, r);
+          await this.store.save(r);
+        }
+      }
+    }
+
+    return Array.from(byId.values())
+      .filter((r) => r.privacy === 'public' && r.status !== 'ENDED' && r.status !== 'CANCELLED')
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
       .slice(0, 40)
       .map((r) => this.toPublicSummary(r));
@@ -160,7 +201,7 @@ export class RoomService {
     };
     permissions?: WatchPartyPermissions;
   }> {
-    const room = await this.store.getByCodeOrId(codeOrId);
+    const room = await this.getRoomOrLoad(codeOrId);
     if (!room) return { exists: false };
 
     return {
@@ -189,29 +230,80 @@ export class RoomService {
   async createRoom(
     input: CreateRoomInput,
     verifiedMember?: AuthenticatedMemberContext | null
-  ): Promise<{
-    room: WatchPartyRoomSnapshot;
-    participant: WatchPartyParticipantRecord;
-    sessionToken: string;
-    tokenExpiresAt: number;
-  }> {
+  ): Promise<
+    | {
+        ok: true;
+        room: WatchPartyRoomSnapshot;
+        participant: WatchPartyParticipantRecord;
+        sessionToken: string;
+        tokenExpiresAt: number;
+      }
+    | {
+        ok: false;
+        status: number;
+        code: string;
+        error: string;
+      }
+  > {
+    if (!verifiedMember && input.host.isGuest === false) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Sign in with your ULTRA+ account or continue as a guest to host a Watch Party.'
+      };
+    }
+
+    let verifiedProfileId = input.host.profileId;
+    let verifiedProfileName: string | undefined;
+    let verifiedProfileAvatar: string | undefined;
+    let verifiedMaxAgeBand = input.host.maxAgeBand;
+    let verifiedRegion = input.host.ratingRegion;
+
+    if (verifiedMember) {
+      const profileCheck = await this.repository.verifyAuthenticatedProfile(
+        verifiedMember.userId,
+        input.host.profileId
+      );
+      if (!profileCheck.ok) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'FORBIDDEN_PROFILE',
+          error: profileCheck.error || 'Selected profile is not owned by the authenticated account.'
+        };
+      }
+      verifiedProfileId = profileCheck.profileId || verifiedMember.userId;
+      verifiedProfileName = profileCheck.resolvedName;
+      verifiedProfileAvatar = profileCheck.resolvedAvatar;
+      verifiedMaxAgeBand = verifiedMaxAgeBand || profileCheck.maxAgeBand;
+      verifiedRegion = verifiedRegion || profileCheck.ratingRegion;
+    }
+
     const env = getEnvironment();
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
 
     const roomId = generateRoomId();
     let roomCode = generateRoomCode();
-    // Guarantee uniqueness against active rooms
-    for (let i = 0; i < 5; i++) {
-      const existing = await this.store.getByCodeOrId(roomCode);
+    for (let i = 0; i < 6; i++) {
+      const existing = await this.getRoomOrLoad(roomCode);
       if (!existing) break;
       roomCode = generateRoomCode();
     }
 
-    const isGuest = !verifiedMember && input.host.isGuest !== false;
-    const hostParticipantId = verifiedMember?.userId || input.host.participantId || generateParticipantId(isGuest);
-    const hostProfileId = input.host.profileId || hostParticipantId;
-    const hostName = normalizeDisplayName(input.host.name, isGuest ? 'Guest Host' : 'ULTRA+ Host');
+    const isGuest = !verifiedMember;
+    const hostParticipantId = verifiedMember
+      ? verifiedMember.userId
+      : input.host.participantId && input.host.participantId.startsWith('guest_')
+      ? input.host.participantId
+      : generateParticipantId(true);
+    const hostProfileId = verifiedMember ? verifiedProfileId || verifiedMember.userId : hostParticipantId;
+    const hostName = normalizeDisplayName(
+      verifiedMember ? verifiedProfileName || input.host.name : input.host.name,
+      isGuest ? 'Guest Host' : 'ULTRA+ Host'
+    );
+    const hostAvatar = verifiedMember ? verifiedProfileAvatar || input.host.avatar : input.host.avatar;
     const server: 'vidzen' | 'moviesapi' = isSupportedWatchPartyProvider(input.server)
       ? input.server
       : 'vidzen';
@@ -227,7 +319,7 @@ export class RoomService {
       supabaseUserId: verifiedMember?.userId,
       isGuest,
       name: hostName,
-      avatar: input.host.avatar,
+      avatar: hostAvatar,
       role: 'host',
       isHost: true,
       isCoHost: false,
@@ -239,21 +331,24 @@ export class RoomService {
       isSpeaking: false,
       micAllowedByHost: true,
       cameraAllowedByHost: true,
-      maxAgeBand: input.host.maxAgeBand,
-      ratingRegion: input.host.ratingRegion
+      maxAgeBand: verifiedMaxAgeBand,
+      ratingRegion: verifiedRegion
     };
 
     const passwordHash = input.password ? hashRoomPassword(input.password) : null;
-    const effectiveMaxAgeBand = computeStrictestAgeBand([input.host.maxAgeBand]);
+    const effectiveMaxAgeBand = computeStrictestAgeBand([verifiedMaxAgeBand]);
 
     const room: WatchPartyRoomInternal = {
       id: roomId,
       roomCode,
       partyName: input.partyName || `${hostName}'s Cinema Room`,
+      description: input.description || '',
       hostId: hostParticipantId,
+      hostSupabaseUserId: verifiedMember?.userId,
       hostProfileId,
       hostName,
-      hostAvatar: input.host.avatar,
+      hostAvatar,
+      hostIsGuest: isGuest,
       content: {
         id: input.content.id || input.content.tmdbId,
         tmdbId: input.content.tmdbId,
@@ -317,11 +412,12 @@ export class RoomService {
       },
       chat: [
         {
-          id: generateEntityId('msg'),
+          id: generateUuid(),
           senderId: 'system',
           senderName: 'ULTRA+ Cinema',
           isHost: false,
           message: `Room ${roomCode} created by ${hostName}. Sync engine ready.`,
+          messageType: 'system',
           createdAt: nowIso
         }
       ],
@@ -341,8 +437,6 @@ export class RoomService {
       expiresAt: now + env.roomTtlMs
     };
 
-    await this.store.save(room);
-
     const { token, expiresAt } = issueRoomSessionToken({
       participantId: hostParticipantId,
       profileId: hostProfileId,
@@ -353,11 +447,24 @@ export class RoomService {
       supabaseUserId: verifiedMember?.userId
     });
 
+    const persistRes = await this.repository.createRoomAtomic(room, hostParticipant, token, expiresAt);
+    if (!persistRes.ok) {
+      return {
+        ok: false,
+        status: 500,
+        code: persistRes.code || 'PERSISTENCE_ERROR',
+        error: persistRes.error || 'Failed to persist Watch Party room to database.'
+      };
+    }
+
+    await this.store.save(room);
+
     if (room.privacy === 'public') {
       this.listeners.onPublicDirectoryChanged?.();
     }
 
     return {
+      ok: true,
       room: this.toSnapshot(room),
       participant: hostParticipant,
       sessionToken: token,
@@ -378,11 +485,28 @@ export class RoomService {
         tokenExpiresAt: number;
       }
     | {
-        status: 'error' | 'locked' | 'ended' | 'full' | 'password_required' | 'invalid_password' | 'banned';
+        status:
+          | 'error'
+          | 'locked'
+          | 'ended'
+          | 'full'
+          | 'password_required'
+          | 'invalid_password'
+          | 'invalid_invite'
+          | 'banned'
+          | 'unauthorized'
+          | 'forbidden_profile';
         error: string;
       }
   > {
-    const room = await this.store.getByCodeOrId(codeOrId);
+    if (!verifiedMember && input.isGuest === false) {
+      return {
+        status: 'unauthorized',
+        error: 'Authentication is required to join as an ULTRA+ member, or switch to Guest mode.'
+      };
+    }
+
+    const room = await this.getRoomOrLoad(codeOrId);
     if (!room) {
       return { status: 'error', error: 'Watch Party room not found or expired.' };
     }
@@ -391,16 +515,71 @@ export class RoomService {
       return { status: 'ended', error: 'This Watch Party has already ended.' };
     }
 
-    const isGuest = !verifiedMember && input.isGuest !== false;
-    const candidateId = verifiedMember?.userId || input.participantId || generateParticipantId(isGuest);
-    const existingParticipant = room.participants.find((p) => p.id === candidateId);
+    let verifiedProfileId = input.profileId;
+    let verifiedProfileName: string | undefined;
+    let verifiedProfileAvatar: string | undefined;
+    let verifiedMaxAgeBand = input.maxAgeBand;
+    let verifiedRegion = input.ratingRegion;
 
-    if (room.bannedIds.includes(candidateId)) {
+    if (verifiedMember) {
+      const profileCheck = await this.repository.verifyAuthenticatedProfile(
+        verifiedMember.userId,
+        input.profileId
+      );
+      if (!profileCheck.ok) {
+        return {
+          status: 'forbidden_profile',
+          error: profileCheck.error || 'Selected profile does not belong to your authenticated account.'
+        };
+      }
+      verifiedProfileId = profileCheck.profileId || verifiedMember.userId;
+      verifiedProfileName = profileCheck.resolvedName;
+      verifiedProfileAvatar = profileCheck.resolvedAvatar;
+      verifiedMaxAgeBand = verifiedMaxAgeBand || profileCheck.maxAgeBand;
+      verifiedRegion = verifiedRegion || profileCheck.ratingRegion;
+    }
+
+    const isGuest = !verifiedMember;
+    const candidateId = verifiedMember
+      ? verifiedMember.userId
+      : input.participantId && input.participantId.startsWith('guest_')
+      ? input.participantId
+      : generateParticipantId(true);
+
+    const existingParticipant = room.participants.find(
+      (p) => p.id === candidateId || (verifiedMember?.userId && p.supabaseUserId === verifiedMember.userId)
+    );
+
+    if (
+      room.bannedIds.includes(candidateId) ||
+      (verifiedMember?.userId && room.bannedIds.includes(verifiedMember.userId))
+    ) {
       return { status: 'banned', error: 'You have been removed from this Watch Party by the host.' };
     }
 
-    // Check password for new entrants (reconnecting existing participant bypasses password prompt)
-    if (!existingParticipant && room.passwordHash) {
+    let grantedRole: 'participant' | 'cohost' = 'participant';
+    let inviteValidated = false;
+
+    if (!existingParticipant && input.inviteToken && this.repository.isEnabled()) {
+      const invRes = await this.repository.validateAndConsumeInvitation(
+        room.id,
+        input.inviteToken,
+        verifiedMember?.userId
+      );
+      if (!invRes.ok) {
+        return {
+          status: 'invalid_invite',
+          error: invRes.error || 'Invalid or expired Watch Party invitation link.'
+        };
+      }
+      inviteValidated = true;
+      if (invRes.data?.role === 'cohost') {
+        grantedRole = 'cohost';
+      }
+    }
+
+    // Check password for new entrants (valid invitation token bypasses room password prompt)
+    if (!existingParticipant && room.passwordHash && !inviteValidated) {
       if (!input.password) {
         return { status: 'password_required', error: 'A room password is required to join.' };
       }
@@ -410,7 +589,7 @@ export class RoomService {
     }
 
     if (!existingParticipant) {
-      if (room.status === 'LOCKED') {
+      if (room.status === 'LOCKED' && !inviteValidated) {
         return { status: 'locked', error: 'This room is locked by the host.' };
       }
       if (room.settings.lockWhenStarted && (room.playbackState.playing || room.startedAt)) {
@@ -426,8 +605,12 @@ export class RoomService {
 
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
-    const displayName = normalizeDisplayName(input.name, isGuest ? 'Guest Viewer' : 'ULTRA+ Member');
-    const profileId = input.profileId || candidateId;
+    const displayName = normalizeDisplayName(
+      verifiedMember ? verifiedProfileName || input.name : input.name,
+      isGuest ? 'Guest Viewer' : 'ULTRA+ Member'
+    );
+    const profileId = verifiedMember ? verifiedProfileId || candidateId : candidateId;
+    const avatar = verifiedMember ? verifiedProfileAvatar || input.avatar : input.avatar;
 
     if (existingParticipant) {
       this.clearParticipantGraceTimer(room.id, existingParticipant.id);
@@ -437,17 +620,16 @@ export class RoomService {
 
       existingParticipant.name = displayName;
       existingParticipant.profileId = profileId;
-      existingParticipant.avatar = input.avatar ?? existingParticipant.avatar;
+      existingParticipant.avatar = avatar ?? existingParticipant.avatar;
       existingParticipant.lastSeenAt = now;
       existingParticipant.status = 'connected';
-      if (input.maxAgeBand) existingParticipant.maxAgeBand = input.maxAgeBand;
-      if (input.ratingRegion) existingParticipant.ratingRegion = input.ratingRegion;
+      if (verifiedMaxAgeBand) existingParticipant.maxAgeBand = verifiedMaxAgeBand;
+      if (verifiedRegion) existingParticipant.ratingRegion = verifiedRegion;
 
       this.recomputeAgeCeiling(room);
       room.emptySince = null;
       room.updatedAt = nowIso;
       room.lastActivityAt = now;
-      await this.store.save(room);
 
       const { token, expiresAt } = issueRoomSessionToken({
         participantId: existingParticipant.id,
@@ -458,6 +640,16 @@ export class RoomService {
         isGuest: existingParticipant.isGuest,
         supabaseUserId: verifiedMember?.userId
       });
+
+      await this.repository.upsertMember(room.id, existingParticipant);
+      await this.repository.upsertSession({
+        roomId: room.id,
+        participant: existingParticipant,
+        sessionToken: token,
+        expiresAt
+      });
+      await this.repository.updateRoomState(room);
+      await this.store.save(room);
 
       return {
         status: 'joined',
@@ -474,39 +666,47 @@ export class RoomService {
       supabaseUserId: verifiedMember?.userId,
       isGuest,
       name: displayName,
-      avatar: input.avatar,
-      role: 'participant',
+      avatar,
+      role: grantedRole,
       isHost: false,
-      isCoHost: false,
+      isCoHost: grantedRole === 'cohost',
       joinedAt: nowIso,
       lastSeenAt: now,
-      status: room.settings.permissions.hostApprovalRequired ? 'waiting_approval' : 'connected',
+      status: room.settings.permissions.hostApprovalRequired && !inviteValidated ? 'waiting_approval' : 'connected',
       isMuted: true,
       isCameraOn: false,
       isSpeaking: false,
       micAllowedByHost: room.settings.permissions.globalMicAllowed,
       cameraAllowedByHost: room.settings.permissions.globalCameraAllowed,
-      maxAgeBand: input.maxAgeBand,
-      ratingRegion: input.ratingRegion
+      maxAgeBand: verifiedMaxAgeBand,
+      ratingRegion: verifiedRegion
     };
 
-    if (room.settings.permissions.hostApprovalRequired) {
+    if (participant.status === 'waiting_approval') {
       if (!room.waitingRoom.some((p) => p.id === participant.id)) {
         room.waitingRoom.push(participant);
       }
       room.updatedAt = nowIso;
       room.lastActivityAt = now;
-      await this.store.save(room);
 
       const { token, expiresAt } = issueRoomSessionToken({
         participantId: participant.id,
         profileId: participant.profileId,
         roomId: room.id,
         roomCode: room.roomCode,
-        role: 'participant',
+        role: participant.role,
         isGuest,
         supabaseUserId: verifiedMember?.userId
       });
+
+      await this.repository.upsertMember(room.id, participant);
+      await this.repository.upsertSession({
+        roomId: room.id,
+        participant,
+        sessionToken: token,
+        expiresAt
+      });
+      await this.store.save(room);
 
       return {
         status: 'waiting_approval',
@@ -529,34 +729,43 @@ export class RoomService {
         type: 'join'
       }
     ];
-    room.chat = [
-      ...room.chat.slice(-99),
-      {
-        id: generateEntityId('msg'),
-        senderId: 'system',
-        senderName: 'ULTRA+ Cinema',
-        isHost: false,
-        message: `${displayName} joined the cinema room.`,
-        createdAt: nowIso
-      }
-    ];
+    const joinSystemMsg: WatchPartyChatMessage = {
+      id: generateUuid(),
+      senderId: 'system',
+      senderName: 'ULTRA+ Cinema',
+      isHost: false,
+      message: `${displayName} joined the cinema room.`,
+      messageType: 'system',
+      createdAt: nowIso
+    };
+    room.chat = [...room.chat.slice(-99), joinSystemMsg];
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
-    await this.store.save(room);
-
-    if (room.privacy === 'public') {
-      this.listeners.onPublicDirectoryChanged?.();
-    }
 
     const { token, expiresAt } = issueRoomSessionToken({
       participantId: participant.id,
       profileId: participant.profileId,
       roomId: room.id,
       roomCode: room.roomCode,
-      role: 'participant',
+      role: participant.role,
       isGuest,
       supabaseUserId: verifiedMember?.userId
     });
+
+    await this.repository.upsertMember(room.id, participant);
+    await this.repository.upsertSession({
+      roomId: room.id,
+      participant,
+      sessionToken: token,
+      expiresAt
+    });
+    await this.repository.appendMessage(room.id, joinSystemMsg);
+    await this.repository.updateRoomState(room);
+    await this.store.save(room);
+
+    if (room.privacy === 'public') {
+      this.listeners.onPublicDirectoryChanged?.();
+    }
 
     return {
       status: 'joined',
@@ -568,7 +777,7 @@ export class RoomService {
   }
 
   async attachSocket(roomId: string, participantId: string, socketId: string): Promise<WatchPartyRoomSnapshot | null> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return null;
 
     this.clearParticipantGraceTimer(room.id, participantId);
@@ -582,6 +791,8 @@ export class RoomService {
       }
       room.emptySince = null;
       await this.store.save(room);
+      await this.repository.upsertMember(room.id, participant);
+      await this.repository.updateSessionSocket(room.id, participantId, socketId, 'active');
     }
 
     const waiting = room.waitingRoom.find((p) => p.id === participantId);
@@ -589,6 +800,7 @@ export class RoomService {
       waiting.socketId = socketId;
       waiting.lastSeenAt = Date.now();
       await this.store.save(room);
+      await this.repository.updateSessionSocket(room.id, participantId, socketId, 'active');
     }
 
     return this.toSnapshot(room);
@@ -598,7 +810,7 @@ export class RoomService {
     room?: WatchPartyRoomSnapshot;
     graceStarted?: boolean;
   }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return {};
 
     const participant = room.participants.find((p) => p.id === participantId);
@@ -611,6 +823,8 @@ export class RoomService {
     participant.isSpeaking = false;
     participant.lastSeenAt = Date.now();
     await this.store.save(room);
+    await this.repository.upsertMember(room.id, participant);
+    await this.repository.updateSessionSocket(room.id, participantId, null, 'active');
 
     const env = getEnvironment();
     if (room.hostId === participantId) {
@@ -639,7 +853,7 @@ export class RoomService {
     ended?: boolean;
     hostChanged?: { newHostId: string; newHostName: string; previousHostId: string };
   }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return {};
 
     this.clearParticipantGraceTimer(room.id, participantId);
@@ -662,6 +876,9 @@ export class RoomService {
       ];
     }
 
+    await this.repository.markMemberLeft(room.id, participantId, 'left');
+    await this.repository.updateSessionSocket(room.id, participantId, null, 'ended');
+
     if (room.participants.length === 0) {
       this.clearHostGraceTimer(room.id);
       room.emptySince = now;
@@ -669,6 +886,7 @@ export class RoomService {
       room.updatedAt = nowIso;
       room.lastActivityAt = now;
       await this.store.save(room);
+      await this.repository.updateRoomState(room);
       if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
       return { room: this.toSnapshot(room), ended: false };
     }
@@ -676,7 +894,7 @@ export class RoomService {
     let hostChanged: { newHostId: string; newHostName: string; previousHostId: string } | undefined;
     if (room.hostId === participantId) {
       this.clearHostGraceTimer(room.id);
-      const promoted = this.promoteNextHost(room, participantId, 'host_left');
+      const promoted = await this.promoteNextHost(room, participantId, 'host_left');
       if (promoted) {
         hostChanged = {
           newHostId: promoted.id,
@@ -690,6 +908,7 @@ export class RoomService {
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
     await this.store.save(room);
+    await this.repository.updateRoomState(room);
     if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
 
     return {
@@ -701,7 +920,7 @@ export class RoomService {
 
   private async finalizeHostDisconnect(roomId: string, hostId: string): Promise<void> {
     this.hostGraceTimers.delete(roomId);
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return;
     const host = room.participants.find((p) => p.id === hostId);
     if (host && host.status === 'connected' && host.socketId) return;
@@ -710,20 +929,25 @@ export class RoomService {
     const nowIso = new Date(now).toISOString();
     room.participants = room.participants.filter((p) => p.id !== hostId);
 
+    await this.repository.markMemberLeft(room.id, hostId, 'disconnected');
+    await this.repository.updateSessionSocket(room.id, hostId, null, 'ended');
+
     if (room.participants.length === 0) {
       room.emptySince = now;
       room.playbackState.playing = false;
       room.updatedAt = nowIso;
       await this.store.save(room);
+      await this.repository.updateRoomState(room);
       if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
       return;
     }
 
-    const promoted = this.promoteNextHost(room, hostId, 'host_disconnected_grace_expired');
+    const promoted = await this.promoteNextHost(room, hostId, 'host_disconnected_grace_expired');
     this.recomputeAgeCeiling(room);
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
     await this.store.save(room);
+    await this.repository.updateRoomState(room);
 
     if (promoted) {
       const snapshot = this.toSnapshot(room);
@@ -741,7 +965,7 @@ export class RoomService {
 
   private async finalizeParticipantDisconnect(roomId: string, participantId: string): Promise<void> {
     this.participantGraceTimers.delete(`${roomId}:${participantId}`);
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return;
     const p = room.participants.find((item) => item.id === participantId);
     if (!p || (p.status === 'connected' && p.socketId)) return;
@@ -765,20 +989,17 @@ export class RoomService {
     ];
     room.updatedAt = nowIso;
     await this.store.save(room);
+    await this.repository.markMemberLeft(room.id, participantId, 'timed_out');
+    await this.repository.updateSessionSocket(room.id, participantId, null, 'ended');
+    await this.repository.updateRoomState(room);
     if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
   }
 
-  /**
-   * Deterministic Host Promotion Policy:
-   * 1. Connected co-hosts ordered by earliest joinedAt
-   * 2. Connected participants ordered by earliest joinedAt
-   * 3. Any remaining participant ordered by earliest joinedAt
-   */
-  private promoteNextHost(
+  private async promoteNextHost(
     room: WatchPartyRoomInternal,
     previousHostId: string,
     reason: 'transferred' | 'host_disconnected_grace_expired' | 'host_left'
-  ): WatchPartyParticipantRecord | null {
+  ): Promise<WatchPartyParticipantRecord | null> {
     const candidates = room.participants.filter((p) => p.id !== previousHostId);
     if (candidates.length === 0) return null;
 
@@ -809,9 +1030,11 @@ export class RoomService {
     });
 
     room.hostId = winner.id;
+    room.hostSupabaseUserId = winner.supabaseUserId;
     room.hostProfileId = winner.profileId;
     room.hostName = winner.name;
     room.hostAvatar = winner.avatar;
+    room.hostIsGuest = winner.isGuest;
 
     const nowIso = new Date().toISOString();
     const messageText =
@@ -819,17 +1042,16 @@ export class RoomService {
         ? `Host role transferred to ${winner.name}.`
         : `${winner.name} is now the Watch Party host.`;
 
-    room.chat = [
-      ...room.chat.slice(-99),
-      {
-        id: generateEntityId('msg'),
-        senderId: 'system',
-        senderName: 'ULTRA+ Cinema',
-        isHost: false,
-        message: messageText,
-        createdAt: nowIso
-      }
-    ];
+    const sysMsg: WatchPartyChatMessage = {
+      id: generateUuid(),
+      senderId: 'system',
+      senderName: 'ULTRA+ Cinema',
+      isHost: false,
+      message: messageText,
+      messageType: 'system',
+      createdAt: nowIso
+    };
+    room.chat = [...room.chat.slice(-99), sysMsg];
     room.activityLog = [
       ...room.activityLog.slice(-49),
       {
@@ -840,6 +1062,8 @@ export class RoomService {
       }
     ];
 
+    await this.repository.upsertMember(room.id, winner);
+    await this.repository.appendMessage(room.id, sysMsg);
     return winner;
   }
 
@@ -848,7 +1072,7 @@ export class RoomService {
     actorId: string,
     input: PlaybackCommandInput
   ): Promise<{ ok: true; event: PlaybackSyncEventPayload; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
 
@@ -858,7 +1082,6 @@ export class RoomService {
     const isAuthorizedController =
       actor.isHost || actor.isCoHost || room.settings.permissions.followersCanControlPlayback;
 
-    // Non-controllers may only report heartbeat telemetry of their own position? No, playback state authority stays restricted.
     if (!isAuthorizedController) {
       return { ok: false, error: 'Only the host can control synchronized playback for this room.' };
     }
@@ -911,6 +1134,13 @@ export class RoomService {
 
     await this.store.save(room);
 
+    // Persist playback transitions immediately; throttle 5s heartbeats to avoid redundant SQL writes
+    const lastPersist = this.lastPlaybackPersistAt.get(room.id) || 0;
+    if (input.action !== 'heartbeat' || now - lastPersist >= 15_000) {
+      this.lastPlaybackPersistAt.set(room.id, now);
+      await this.repository.updateRoomState(room);
+    }
+
     const payload: PlaybackSyncEventPayload = {
       roomId: room.id,
       action: input.action,
@@ -937,7 +1167,7 @@ export class RoomService {
     text: string,
     isSpoiler = false
   ): Promise<{ ok: true; message: WatchPartyChatMessage } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
     if (!room.settings.chatAvailable) return { ok: false, error: 'Chat is disabled by the host.' };
@@ -950,24 +1180,54 @@ export class RoomService {
 
     const now = Date.now();
     const msg: WatchPartyChatMessage = {
-      id: generateEntityId('msg'),
+      id: generateUuid(),
       senderId: sender.id,
+      senderSupabaseUserId: sender.supabaseUserId,
+      senderProfileId: sender.profileId,
       senderName: sender.name,
       senderAvatar: sender.avatar,
       isHost: sender.isHost,
       isCoHost: sender.isCoHost,
       isGuest: sender.isGuest,
       message: cleanMessage,
+      messageType: 'chat',
       isSpoiler: Boolean(isSpoiler),
       createdAt: new Date(now).toISOString()
     };
 
-    room.chat = [...room.chat, msg].slice(-100);
-    room.updatedAt = msg.createdAt;
+    // Persist to PostgreSQL BEFORE claiming delivery (never emit/ack ok on persistence failure)
+    const dbRes = await this.repository.appendMessage(room.id, msg);
+    if (!dbRes.ok) {
+      return { ok: false, error: dbRes.error || 'Failed to save message to Watch Party history.' };
+    }
+
+    const persistedMsg = dbRes.data || msg;
+    const deduped = room.chat.filter((m) => m.id !== persistedMsg.id);
+    room.chat = [...deduped, persistedMsg].slice(-100);
+    room.updatedAt = persistedMsg.createdAt;
     room.lastActivityAt = now;
     await this.store.save(room);
 
-    return { ok: true, message: msg };
+    const { senderSupabaseUserId: _suid, senderProfileId: _spid, ...publicMsg } = persistedMsg;
+    return { ok: true, message: publicMsg };
+  }
+
+  async getPersistedMessages(roomId: string): Promise<{ ok: true; messages: WatchPartyChatMessage[] } | { ok: false; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, error: 'Room not found.' };
+
+    if (this.repository.isEnabled()) {
+      const dbRes = await this.repository.fetchMessages(room.id, 100);
+      if (dbRes.ok && dbRes.data) {
+        room.chat = dbRes.data;
+        await this.store.save(room);
+      }
+    }
+
+    return {
+      ok: true,
+      messages: room.chat.map(({ senderSupabaseUserId: _suid, senderProfileId: _spid, ...msg }) => msg)
+    };
   }
 
   async createReaction(
@@ -975,7 +1235,7 @@ export class RoomService {
     participantId: string,
     emoji: string
   ): Promise<{ ok: true; reaction: QuickReactionBroadcast } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     const sender = room.participants.find((p) => p.id === participantId);
     if (!sender) return { ok: false, error: 'Not in room.' };
@@ -1013,7 +1273,7 @@ export class RoomService {
       cameraAllowedByHost: boolean;
     };
   } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     const participant = room.participants.find((p) => p.id === participantId);
     if (!participant) return { ok: false, error: 'Not in room.' };
@@ -1027,6 +1287,7 @@ export class RoomService {
     participant.lastSeenAt = Date.now();
 
     await this.store.save(room);
+    await this.repository.upsertMember(room.id, participant);
 
     return {
       ok: true,
@@ -1058,7 +1319,7 @@ export class RoomService {
       locked?: boolean;
     }
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the host can change room settings.' };
 
@@ -1122,6 +1383,7 @@ export class RoomService {
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
     await this.store.save(room);
+    await this.repository.updateRoomState(room);
     this.listeners.onPublicDirectoryChanged?.();
 
     return { ok: true, snapshot: this.toSnapshot(room) };
@@ -1132,7 +1394,7 @@ export class RoomService {
     actorId: string,
     targetId: string
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot; targetSocketId?: string | null } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Host authorization required.' };
 
@@ -1152,6 +1414,8 @@ export class RoomService {
     room.updatedAt = new Date().toISOString();
     room.lastActivityAt = Date.now();
     await this.store.save(room);
+    await this.repository.upsertMember(room.id, admitted);
+    await this.repository.updateRoomState(room);
 
     return {
       ok: true,
@@ -1165,7 +1429,7 @@ export class RoomService {
     actorId: string,
     targetId: string
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot; targetSocketId?: string | null } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Host authorization required.' };
 
@@ -1173,6 +1437,8 @@ export class RoomService {
     room.waitingRoom = room.waitingRoom.filter((p) => p.id !== targetId);
     room.updatedAt = new Date().toISOString();
     await this.store.save(room);
+    await this.repository.markMemberLeft(room.id, targetId, 'rejected');
+    await this.repository.updateSessionSocket(room.id, targetId, null, 'ended');
 
     return {
       ok: true,
@@ -1184,9 +1450,10 @@ export class RoomService {
   async kickParticipant(
     roomId: string,
     actorId: string,
-    targetId: string
+    targetId: string,
+    reason?: string
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot; targetSocketId?: string | null } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the host can remove participants.' };
     if (targetId === actorId) return { ok: false, error: 'Host cannot kick themselves.' };
@@ -1194,10 +1461,15 @@ export class RoomService {
     const target = room.participants.find((p) => p.id === targetId);
     if (!target) return { ok: false, error: 'Participant not found in room.' };
 
+    const actor = room.participants.find((p) => p.id === actorId);
+
     this.clearParticipantGraceTimer(room.id, targetId);
     room.participants = room.participants.filter((p) => p.id !== targetId);
     if (!room.bannedIds.includes(targetId)) {
       room.bannedIds.push(targetId);
+    }
+    if (target.supabaseUserId && !room.bannedIds.includes(target.supabaseUserId)) {
+      room.bannedIds.push(target.supabaseUserId);
     }
 
     const nowIso = new Date().toISOString();
@@ -1215,6 +1487,20 @@ export class RoomService {
     room.lastActivityAt = Date.now();
     await this.store.save(room);
 
+    await this.repository.createBan({
+      roomId: room.id,
+      targetParticipantId: target.id,
+      targetSupabaseUserId: target.supabaseUserId,
+      targetProfileId: target.profileId,
+      targetName: target.name,
+      bannedByParticipantId: actorId,
+      bannedBySupabaseUserId: actor?.supabaseUserId,
+      reason: sanitizeText(reason, 200) || 'Removed by host'
+    });
+    await this.repository.markMemberLeft(room.id, targetId, 'kicked');
+    await this.repository.updateSessionSocket(room.id, targetId, null, 'ended');
+    await this.repository.updateRoomState(room);
+
     return {
       ok: true,
       snapshot: this.toSnapshot(room),
@@ -1229,7 +1515,7 @@ export class RoomService {
     micAllowed: boolean,
     cameraAllowed?: boolean
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot; targetSocketId?: string | null } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the host can update participant permissions.' };
 
@@ -1250,6 +1536,7 @@ export class RoomService {
 
     room.updatedAt = new Date().toISOString();
     await this.store.save(room);
+    await this.repository.upsertMember(room.id, target);
 
     return {
       ok: true,
@@ -1263,12 +1550,14 @@ export class RoomService {
     actorId: string,
     targetId: string
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot; newHostName: string } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the current host can transfer host control.' };
 
     const target = room.participants.find((p) => p.id === targetId);
     if (!target) return { ok: false, error: 'Target participant is not in the room.' };
+
+    const previousHost = room.participants.find((p) => p.id === actorId);
 
     room.participants.forEach((p) => {
       if (p.id === targetId) {
@@ -1284,24 +1573,30 @@ export class RoomService {
     });
 
     room.hostId = target.id;
+    room.hostSupabaseUserId = target.supabaseUserId;
     room.hostProfileId = target.profileId;
     room.hostName = target.name;
     room.hostAvatar = target.avatar;
+    room.hostIsGuest = target.isGuest;
 
     const nowIso = new Date().toISOString();
-    room.chat = [
-      ...room.chat.slice(-99),
-      {
-        id: generateEntityId('msg'),
-        senderId: 'system',
-        senderName: 'ULTRA+ Cinema',
-        isHost: false,
-        message: `${target.name} is now the Watch Party host.`,
-        createdAt: nowIso
-      }
-    ];
+    const sysMsg: WatchPartyChatMessage = {
+      id: generateUuid(),
+      senderId: 'system',
+      senderName: 'ULTRA+ Cinema',
+      isHost: false,
+      message: `${target.name} is now the Watch Party host.`,
+      messageType: 'system',
+      createdAt: nowIso
+    };
+    room.chat = [...room.chat.slice(-99), sysMsg];
     room.updatedAt = nowIso;
     await this.store.save(room);
+
+    if (previousHost) await this.repository.upsertMember(room.id, previousHost);
+    await this.repository.upsertMember(room.id, target);
+    await this.repository.appendMessage(room.id, sysMsg);
+    await this.repository.updateRoomState(room);
 
     return {
       ok: true,
@@ -1314,7 +1609,7 @@ export class RoomService {
     roomId: string,
     actorId: string
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the host can end this Watch Party.' };
 
@@ -1325,6 +1620,11 @@ export class RoomService {
     room.playbackState.playing = false;
     room.updatedAt = nowIso;
     await this.store.save(room);
+    await this.repository.updateRoomState(room);
+    for (const p of room.participants) {
+      await this.repository.updateSessionSocket(room.id, p.id, null, 'ended');
+    }
+
     if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
 
     return { ok: true, snapshot: this.toSnapshot(room) };
@@ -1348,7 +1648,7 @@ export class RoomService {
       };
     }
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     const actor = room.participants.find((p) => p.id === actorId);
     if (!actor) return { ok: false, error: 'Not a participant.' };
@@ -1426,12 +1726,172 @@ export class RoomService {
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
     await this.store.save(room);
+    await this.repository.updateRoomState(room);
 
     return { ok: true, snapshot: this.toSnapshot(room) };
   }
 
+  async createInvitation(
+    roomId: string,
+    actorId: string,
+    options: {
+      invitedEmail?: string;
+      invitedProfileId?: string;
+      role?: 'participant' | 'cohost';
+      maxUses?: number;
+      expiresInHours?: number;
+    }
+  ): Promise<
+    | { ok: true; invitation: WatchPartyInvitationSummary; inviteToken: string }
+    | { ok: false; status: number; error: string }
+  > {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, status: 404, error: 'Watch Party room not found.' };
+
+    const actor = room.participants.find((p) => p.id === actorId);
+    if (!actor || (!actor.isHost && !actor.isCoHost && room.hostId !== actorId)) {
+      return { ok: false, status: 403, error: 'Only the host can create Watch Party invitations.' };
+    }
+
+    const created = await this.repository.createInvitation({
+      roomId: room.id,
+      inviterParticipantId: actor.id,
+      inviterSupabaseUserId: actor.supabaseUserId,
+      invitedEmail: sanitizeText(options.invitedEmail, 160) || undefined,
+      invitedProfileId: sanitizeText(options.invitedProfileId, 80) || undefined,
+      role: options.role,
+      maxUses: options.maxUses,
+      expiresInHours: options.expiresInHours
+    });
+
+    if (!created.ok || !created.data) {
+      return { ok: false, status: 500, error: created.error || 'Failed to create invitation.' };
+    }
+
+    return {
+      ok: true,
+      invitation: created.data.invitation,
+      inviteToken: created.data.inviteToken
+    };
+  }
+
+  async listInvitations(
+    roomId: string,
+    actorId: string
+  ): Promise<{ ok: true; invitations: WatchPartyInvitationSummary[] } | { ok: false; status: number; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, status: 404, error: 'Watch Party room not found.' };
+
+    const actor = room.participants.find((p) => p.id === actorId);
+    if (!actor || (!actor.isHost && !actor.isCoHost && room.hostId !== actorId)) {
+      return { ok: false, status: 403, error: 'Only the host can view room invitations.' };
+    }
+
+    const res = await this.repository.listInvitations(room.id);
+    if (!res.ok) {
+      return { ok: false, status: 500, error: res.error || 'Failed to list invitations.' };
+    }
+
+    return { ok: true, invitations: res.data || [] };
+  }
+
+  async revokeInvitation(
+    roomId: string,
+    actorId: string,
+    invitationId: string
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, status: 404, error: 'Watch Party room not found.' };
+    if (!isValidUuid(invitationId)) return { ok: false, status: 400, error: 'Invalid invitation ID.' };
+
+    const actor = room.participants.find((p) => p.id === actorId);
+    if (!actor || (!actor.isHost && !actor.isCoHost && room.hostId !== actorId)) {
+      return { ok: false, status: 403, error: 'Only the host can revoke room invitations.' };
+    }
+
+    const res = await this.repository.revokeInvitation(room.id, invitationId);
+    if (!res.ok) {
+      return { ok: false, status: 500, error: res.error || 'Failed to revoke invitation.' };
+    }
+
+    return { ok: true };
+  }
+
+  async submitReport(
+    roomId: string,
+    actorId: string,
+    payload: {
+      reportedParticipantId?: string;
+      reportedMessageId?: string;
+      reason: string;
+      category?: string;
+      details?: string;
+    }
+  ): Promise<{ ok: true; report: WatchPartyReportSummary } | { ok: false; status: number; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, status: 404, error: 'Watch Party room not found.' };
+
+    const reporter =
+      room.participants.find((p) => p.id === actorId) ||
+      room.waitingRoom.find((p) => p.id === actorId);
+    if (!reporter) {
+      return { ok: false, status: 403, error: 'Only room participants can submit moderation reports.' };
+    }
+
+    const reason = sanitizeText(payload.reason, 200);
+    if (!reason) {
+      return { ok: false, status: 400, error: 'A report reason is required.' };
+    }
+
+    const target = payload.reportedParticipantId
+      ? room.participants.find((p) => p.id === payload.reportedParticipantId)
+      : undefined;
+
+    const res = await this.repository.createReport({
+      roomId: room.id,
+      reportedParticipantId: target?.id || sanitizeText(payload.reportedParticipantId, 80) || undefined,
+      reportedSupabaseUserId: target?.supabaseUserId,
+      reportedProfileId: target?.profileId,
+      reportedName: target?.name,
+      reportedMessageId: sanitizeText(payload.reportedMessageId, 64) || undefined,
+      reporterParticipantId: reporter.id,
+      reporterSupabaseUserId: reporter.supabaseUserId,
+      reporterProfileId: reporter.profileId,
+      reporterName: reporter.name,
+      reason,
+      category: sanitizeText(payload.category, 40) || 'behavior',
+      details: sanitizeText(payload.details, 600) || undefined
+    });
+
+    if (!res.ok || !res.data) {
+      return { ok: false, status: 500, error: res.error || 'Failed to submit report.' };
+    }
+
+    return { ok: true, report: res.data };
+  }
+
+  async listReportsForHost(
+    roomId: string,
+    actorId: string
+  ): Promise<{ ok: true; reports: WatchPartyReportSummary[] } | { ok: false; status: number; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, status: 404, error: 'Watch Party room not found.' };
+
+    const actor = room.participants.find((p) => p.id === actorId);
+    if (!actor || (!actor.isHost && !actor.isCoHost && room.hostId !== actorId)) {
+      return { ok: false, status: 403, error: 'Only the host can view room reports.' };
+    }
+
+    const res = await this.repository.listReports(room.id);
+    if (!res.ok) {
+      return { ok: false, status: 500, error: res.error || 'Failed to load room reports.' };
+    }
+
+    return { ok: true, reports: res.data || [] };
+  }
+
   async getParticipantSocketIdsInRoom(roomId: string): Promise<Map<string, string>> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     const map = new Map<string, string>();
     if (!room) return map;
     room.participants.forEach((p) => {
@@ -1441,7 +1901,7 @@ export class RoomService {
   }
 
   async isParticipantInRoom(roomId: string, participantId: string): Promise<boolean> {
-    const room = await this.store.getById(roomId);
+    const room = await this.getRoomOrLoad(roomId);
     if (!room || room.status === 'ENDED') return false;
     return room.participants.some((p) => p.id === participantId);
   }

@@ -43,12 +43,15 @@ export interface WatchPartyPlaybackState {
 export interface WatchPartyChatMessage {
   id: string;
   senderId: string;
+  senderSupabaseUserId?: string;
+  senderProfileId?: string;
   senderName: string;
   senderAvatar?: string;
   isHost: boolean;
   isCoHost?: boolean;
   isGuest?: boolean;
   message: string;
+  messageType?: 'chat' | 'system';
   isSpoiler?: boolean;
   createdAt: string;
 }
@@ -122,10 +125,13 @@ export interface WatchPartyRoomInternal {
   id: string;
   roomCode: string;
   partyName: string;
+  description?: string;
   hostId: string;
+  hostSupabaseUserId?: string;
   hostProfileId: string;
   hostName: string;
   hostAvatar?: string;
+  hostIsGuest?: boolean;
   content: WatchPartyContentSummary;
   privacy: WatchPartyPrivacy;
   status: WatchPartyStatus;
@@ -222,3 +228,32 @@ export interface ProviderCapability {
     | 'unsupported_for_watch_party';
   notes: string;
 }
+
+export interface WatchPartyInvitationSummary {
+  id: string;
+  partyId: string;
+  invitedEmail?: string | null;
+  invitedProfileId?: string | null;
+  tokenPrefix: string;
+  status: 'active' | 'accepted' | 'revoked' | 'expired';
+  role: 'participant' | 'cohost';
+  maxUses: number;
+  usesCount: number;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface WatchPartyReportSummary {
+  id: string;
+  partyId: string;
+  reportedParticipantId?: string | null;
+  reportedName?: string | null;
+  reporterParticipantId?: string | null;
+  reporterName?: string | null;
+  reason: string;
+  category: string;
+  details?: string | null;
+  status: string;
+  createdAt: string;
+}
+

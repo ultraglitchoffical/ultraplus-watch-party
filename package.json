@@ -12,10 +12,11 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/watchPartyServer.test.ts"
+    "test": "tsx --test tests/watchPartyServer.test.ts tests/supabaseIntegration.test.ts"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
+    "@supabase/supabase-js": "^2.120.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

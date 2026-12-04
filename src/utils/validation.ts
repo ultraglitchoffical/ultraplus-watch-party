@@ -28,6 +28,9 @@ export function sanitizeAvatarUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed.slice(0, 2000);
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -113,6 +116,7 @@ export function validateCreateRoomInput(body: unknown): { valid: true; data: Cre
     valid: true,
     data: {
       partyName: sanitizeText(raw.partyName, 80) || `${hostName}'s Cinema Room`,
+      description: sanitizeText(raw.description, 300) || undefined,
       content: {
         id: Number(raw.content.id) || tmdbId,
         tmdbId,
@@ -158,6 +162,7 @@ export function validateJoinRoomInput(body: unknown): { valid: true; data: JoinR
   }
   const raw = body as Record<string, any>;
   const name = normalizeDisplayName(raw.name, 'Guest Viewer');
+  const rawInvite = typeof raw.inviteToken === 'string' ? raw.inviteToken.trim().slice(0, 128) : undefined;
   return {
     valid: true,
     data: {
@@ -167,6 +172,7 @@ export function validateJoinRoomInput(body: unknown): { valid: true; data: JoinR
       avatar: sanitizeAvatarUrl(raw.avatar),
       isGuest: raw.isGuest !== false,
       password: typeof raw.password === 'string' ? raw.password.trim() : undefined,
+      inviteToken: rawInvite && /^[a-zA-Z0-9_-]{8,128}$/.test(rawInvite) ? rawInvite : undefined,
       maxAgeBand: isValidAgeBand(raw.maxAgeBand) ? raw.maxAgeBand : undefined,
       ratingRegion: sanitizeText(raw.ratingRegion, 8) || undefined
     }
