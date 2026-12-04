@@ -584,6 +584,7 @@ test('ULTRA+ Watch Party Supabase Database + ES256 JWKS Integration Suite', asyn
     assert.equal(created.participant.supabaseUserId, hostUserId);
     assert.equal(mockSupabase.state.rpcCalls, 1);
     assert.equal(mockSupabase.state.tables.watch_parties.length, 1);
+    assert.equal(mockSupabase.state.tables.watch_parties[0].status, 'active', 'OPEN application state must persist as lowercase active');
     assert.equal(mockSupabase.state.tables.watch_party_members.length, 1);
     assert.equal(mockSupabase.state.tables.watch_party_sessions.length, 1);
     assert.equal(mockSupabase.state.tables.watch_party_messages.length, 1);
