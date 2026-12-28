@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { Redis } from 'ioredis';
 import { buildIceServers, getEnvironment, isOriginAllowed } from './config/environment.js';
-import { listProviderCapabilities } from './config/providerRegistry.js';
+import { getDefaultWatchPartyProvider, listProviderCapabilities } from './config/providerRegistry.js';
 import { attachOptionalAuth } from './middleware/authentication.js';
 import { createIpRateLimitMiddleware } from './middleware/rateLimit.js';
 import { CleanupService } from './services/cleanupService.js';
@@ -100,7 +100,7 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
     })
   );
 
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '256kb' }));
   app.use(attachOptionalAuth);
 
   // Root status & health/readiness endpoints (strictly zero secrets)
@@ -128,13 +128,19 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
         jwksConfigured: persistence.jwksConfigured
       },
       publicRoomCount: publicRooms.length,
+      defaultProvider: getDefaultWatchPartyProvider(),
+      maxParticipants: env.maxRoomCapacity,
       timestamp: new Date().toISOString()
     });
   });
 
   app.get('/api/providers', (_req, res) => {
+    const liveEnv = getEnvironment();
     res.status(200).json({
       ok: true,
+      defaultProvider: getDefaultWatchPartyProvider(),
+      cinesrcWatchPartySync: liveEnv.cinesrcWatchPartySync,
+      maxParticipants: liveEnv.maxRoomCapacity,
       providers: listProviderCapabilities()
     });
   });
@@ -150,9 +156,11 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
 
   app.get('/api/rooms', async (_req, res) => {
     const rooms = await roomService.listPublicRooms();
+    const summary = roomService.getPublicDirectorySummary(rooms);
     res.status(200).json({
       ok: true,
-      rooms
+      rooms,
+      summary
     });
   });
 
