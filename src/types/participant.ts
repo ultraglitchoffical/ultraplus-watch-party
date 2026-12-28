@@ -57,6 +57,7 @@ export interface CreateRoomInput {
   globalCameraAllowed?: boolean;
   followersCanControlPlayback?: boolean;
   lockWhenStarted?: boolean;
+  autoFullscreenOnJoin?: boolean;
   maxParticipants?: number;
 }
 
