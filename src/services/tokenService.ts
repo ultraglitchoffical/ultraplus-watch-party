@@ -235,6 +235,14 @@ function validateSupabaseClaims(claims: Record<string, any>, expectedSupabaseUrl
     return { valid: false, reason: 'invalid', error: 'Authenticated token is missing a valid UUID subject.' };
   }
 
+  const emailVerified =
+    claims.user_metadata?.email_verified === false || claims.email_verified === false
+      ? false
+      : Boolean(claims.user_metadata?.email_verified ?? claims.email_verified ?? true);
+  const appMetadataRole =
+    typeof claims.app_metadata?.role === 'string' ? claims.app_metadata.role.trim() : undefined;
+  const appMetadataAdmin = claims.app_metadata?.admin === true;
+
   return {
     valid: true,
     algorithm: 'verified',
@@ -247,7 +255,10 @@ function validateSupabaseClaims(claims: Record<string, any>, expectedSupabaseUrl
           : typeof claims.user_metadata?.name === 'string'
           ? claims.user_metadata.name
           : undefined,
-      role: typeof claims.role === 'string' ? claims.role : undefined
+      role: typeof claims.role === 'string' ? claims.role : undefined,
+      emailVerified,
+      appMetadataRole,
+      appMetadataAdmin
     }
   };
 }
