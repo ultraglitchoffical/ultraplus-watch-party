@@ -76,7 +76,9 @@ export async function createSocketServer(
     },
     onPublicDirectoryChanged: async () => {
       const publicRooms = await roomService.listPublicRooms();
+      const summary = roomService.getPublicDirectorySummary(publicRooms);
       io.to('directory:public').emit('directory:public_rooms', publicRooms);
+      io.to('directory:public').emit('directory:summary', summary);
     }
   });
 
