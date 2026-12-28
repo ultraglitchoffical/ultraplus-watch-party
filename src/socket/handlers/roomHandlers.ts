@@ -15,8 +15,10 @@ export function registerRoomHandlers(io: Server, socket: Socket, roomService: Ro
     socket.join('directory:public');
     data.directorySubscribed = true;
     const rooms = await roomService.listPublicRooms();
+    const summary = roomService.getPublicDirectorySummary(rooms);
     socket.emit('directory:public_rooms', rooms);
-    if (typeof ack === 'function') ack({ ok: true, data: rooms });
+    socket.emit('directory:summary', summary);
+    if (typeof ack === 'function') ack({ ok: true, data: rooms, summary });
   });
 
   socket.on('directory:unsubscribe', () => {
