@@ -33,9 +33,11 @@ export function registerPlaybackHandlers(io: Server, socket: Socket, roomService
       return;
     }
 
-    io.to(`room:${roomId}`).emit('room:playback_sync', result.event);
-    if (payload.action === 'play' || payload.action === 'pause' || payload.action === 'episode_change') {
-      io.to(`room:${roomId}`).emit('room:snapshot', result.snapshot);
+    if (!result.deduplicated) {
+      io.to(`room:${roomId}`).emit('room:playback_sync', result.event);
+      if (payload.action === 'play' || payload.action === 'pause' || payload.action === 'episode_change') {
+        io.to(`room:${roomId}`).emit('room:snapshot', result.snapshot);
+      }
     }
 
     if (typeof ack === 'function') ack({ ok: true, data: result.event });
