@@ -1109,9 +1109,9 @@ export class SupabaseWatchPartyRepository {
       return { ok: false, code: partyErr.code, error: partyErr.message };
     }
 
-    // Clean ephemeral Watch Party resources only (sessions, memberships, transient invites & bans).
-    // Permanent user accounts and social tables remain untouched.
-    const [sessionsRes, membersRes, invitesRes, bansRes] = await Promise.all([
+    // Clean ephemeral Watch Party resources only (sessions and transient invitations).
+    // Preserve member rows and room-scoped bans as historical/moderation records.
+    const [sessionsRes, membersRes, invitesRes] = await Promise.all([
       client.from('watch_party_sessions').delete().eq('party_id', params.roomId),
       client
         .from('watch_party_members')
@@ -1123,12 +1123,10 @@ export class SupabaseWatchPartyRepository {
         })
         .eq('party_id', params.roomId)
         .is('left_at', null),
-      client.from('watch_party_invitations').delete().eq('party_id', params.roomId),
-      client.from('watch_party_bans').delete().eq('party_id', params.roomId)
+      client.from('watch_party_invitations').delete().eq('party_id', params.roomId)
     ]);
 
-    const firstCleanupErr =
-      sessionsRes.error || membersRes.error || invitesRes.error || bansRes.error;
+    const firstCleanupErr = sessionsRes.error || membersRes.error || invitesRes.error;
     if (firstCleanupErr) {
       return { ok: false, code: firstCleanupErr.code, error: firstCleanupErr.message };
     }
