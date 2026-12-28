@@ -11,6 +11,8 @@ import {
 } from '../types/participant.js';
 import {
   WatchPartyChatMessage,
+  WatchPartyChatReplyRef,
+  WatchPartyCustomEmojiToken,
   WatchPartyInvitationSummary,
   WatchPartyParticipantRecord,
   WatchPartyPermissions,
@@ -18,9 +20,16 @@ import {
   WatchPartyQueueItem,
   WatchPartyReportSummary,
   WatchPartyRoomInternal,
-  WatchPartyRoomSnapshot
+  WatchPartyRoomSnapshot,
+  WatchPartyRoomTheme,
+  WatchPartySoundboardPermission
 } from '../types/room.js';
-import { PlaybackCommandInput, PlaybackSyncEventPayload, QuickReactionBroadcast } from '../types/events.js';
+import {
+  PlaybackCommandInput,
+  PlaybackSyncEventPayload,
+  QuickReactionBroadcast,
+  SoundboardPlayBroadcast
+} from '../types/events.js';
 import {
   generateEntityId,
   generateParticipantId,
@@ -60,6 +69,7 @@ export class RoomService {
   private participantGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private lastPlaybackPersistAt: Map<string, number> = new Map();
   private recentCommandIds: Map<string, string[]> = new Map();
+  private soundboardCooldowns: Map<string, number> = new Map();
   private roomLocks: Map<string, Promise<unknown>> = new Map();
   private listeners: RoomServiceEventListener = {};
 
@@ -1261,11 +1271,34 @@ export class RoomService {
     return { ok: true, event: payload, snapshot: this.toSnapshot(room) };
   }
 
+  private isSafeMediaUrl(candidate: unknown): candidate is string {
+    if (typeof candidate !== 'string') return false;
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.length > 1000) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:') return true;
+      if (
+        parsed.protocol === 'http:' &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async appendChatMessage(
     roomId: string,
     senderId: string,
     text: string,
-    isSpoiler = false
+    isSpoiler = false,
+    options?: {
+      replyTo?: Partial<WatchPartyChatReplyRef>;
+      customEmojis?: Array<Partial<WatchPartyCustomEmojiToken>>;
+    }
   ): Promise<{ ok: true; message: WatchPartyChatMessage } | { ok: false; error: string }> {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
@@ -1277,6 +1310,38 @@ export class RoomService {
 
     const cleanMessage = sanitizeText(text, 500);
     if (!cleanMessage) return { ok: false, error: 'Message cannot be empty.' };
+
+    let replyTo: WatchPartyChatReplyRef | undefined;
+    if (options?.replyTo?.messageId) {
+      const replyMsgId = sanitizeText(String(options.replyTo.messageId), 80);
+      const replySender = sanitizeText(String(options.replyTo.senderName || 'Viewer'), 60);
+      const replyPreview = sanitizeText(String(options.replyTo.preview || ''), 120);
+      if (replyMsgId && replyPreview) {
+        replyTo = {
+          messageId: replyMsgId,
+          senderName: replySender || 'Viewer',
+          preview: replyPreview
+        };
+      }
+    }
+
+    let customEmojis: WatchPartyCustomEmojiToken[] | undefined;
+    if (Array.isArray(options?.customEmojis) && options.customEmojis.length > 0) {
+      const sanitizedTokens: WatchPartyCustomEmojiToken[] = [];
+      for (const token of options.customEmojis.slice(0, 8)) {
+        const shortcode = sanitizeText(String(token?.shortcode || ''), 32).replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!shortcode || !this.isSafeMediaUrl(token?.imageUrl)) continue;
+        sanitizedTokens.push({
+          shortcode,
+          imageUrl: token.imageUrl.trim(),
+          name: token.name ? sanitizeText(String(token.name), 48) : undefined,
+          animated: Boolean(token.animated)
+        });
+      }
+      if (sanitizedTokens.length > 0) {
+        customEmojis = sanitizedTokens;
+      }
+    }
 
     const now = Date.now();
     const msg: WatchPartyChatMessage = {
@@ -1292,6 +1357,8 @@ export class RoomService {
       message: cleanMessage,
       messageType: 'chat',
       isSpoiler: Boolean(isSpoiler),
+      replyTo,
+      customEmojis,
       createdAt: new Date(now).toISOString()
     };
 
@@ -1301,7 +1368,11 @@ export class RoomService {
       return { ok: false, error: dbRes.error || 'Failed to save message to Watch Party history.' };
     }
 
-    const persistedMsg = dbRes.data || msg;
+    const persistedMsg: WatchPartyChatMessage = {
+      ...(dbRes.data || msg),
+      ...(replyTo ? { replyTo } : {}),
+      ...(customEmojis ? { customEmojis } : {})
+    };
     const deduped = room.chat.filter((m) => m.id !== persistedMsg.id);
     room.chat = [...deduped, persistedMsg].slice(-100);
     room.updatedAt = persistedMsg.createdAt;
@@ -1333,15 +1404,20 @@ export class RoomService {
   async createReaction(
     roomId: string,
     participantId: string,
-    emoji: string
+    emoji: string,
+    customEmojiUrl?: string
   ): Promise<{ ok: true; reaction: QuickReactionBroadcast } | { ok: false; error: string }> {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     const sender = room.participants.find((p) => p.id === participantId);
     if (!sender) return { ok: false, error: 'Not in room.' };
 
-    const cleanEmoji = sanitizeText(emoji, 12);
+    const cleanEmoji = sanitizeText(emoji, 36);
     if (!cleanEmoji) return { ok: false, error: 'Reaction emoji required.' };
+
+    const safeCustomUrl = customEmojiUrl && this.isSafeMediaUrl(customEmojiUrl)
+      ? customEmojiUrl.trim()
+      : undefined;
 
     room.lastActivityAt = Date.now();
     return {
@@ -1350,9 +1426,92 @@ export class RoomService {
         id: generateEntityId('react'),
         roomId: room.id,
         emoji: cleanEmoji,
+        customEmojiUrl: safeCustomUrl,
         participantId: sender.id,
         participantName: sender.name,
         timestamp: Date.now()
+      }
+    };
+  }
+
+  async createSoundboardPlay(
+    roomId: string,
+    participantId: string,
+    payload: {
+      soundId?: string;
+      soundboardId?: string;
+      soundName?: string;
+      audioUrl?: string;
+      durationMs?: number;
+    }
+  ): Promise<{ ok: true; event: SoundboardPlayBroadcast } | { ok: false; error: string }> {
+    const room = await this.getRoomOrLoad(roomId);
+    if (!room) return { ok: false, error: 'Room not found.' };
+    if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
+
+    const sender = room.participants.find((p) => p.id === participantId);
+    if (!sender) return { ok: false, error: 'You are not a participant in this room.' };
+
+    const enabled = room.settings.soundboardsEnabled !== false;
+    const permission: WatchPartySoundboardPermission =
+      room.settings.soundboardPermission || room.settings.permissions.soundboardPermission || 'everyone';
+
+    if (!enabled || permission === 'disabled') {
+      return { ok: false, error: 'Soundboards are disabled in this room.' };
+    }
+    if (permission === 'hosts_only' && !sender.isHost && !sender.isCoHost) {
+      return { ok: false, error: 'Only hosts and co-hosts can play soundboard clips in this room.' };
+    }
+
+    if (!this.isSafeMediaUrl(payload?.audioUrl)) {
+      return { ok: false, error: 'Invalid soundboard audio URL.' };
+    }
+
+    const soundId = sanitizeText(String(payload?.soundId || ''), 80);
+    const soundboardId = sanitizeText(String(payload?.soundboardId || ''), 80);
+    const soundName = sanitizeText(String(payload?.soundName || ''), 64);
+    if (!soundId || !soundName) {
+      return { ok: false, error: 'Sound identifier and name are required.' };
+    }
+
+    const cooldownSeconds = Math.max(1, Math.min(30, Number(room.settings.soundboardCooldownSeconds || 3)));
+    const cooldownKey = `${room.id}:${sender.id}`;
+    const now = Date.now();
+    const lastPlayed = this.soundboardCooldowns.get(cooldownKey) || 0;
+    if (!sender.isHost && now - lastPlayed < cooldownSeconds * 1000) {
+      const waitSec = Math.ceil((cooldownSeconds * 1000 - (now - lastPlayed)) / 1000);
+      return { ok: false, error: `Soundboard cooldown active (${waitSec}s remaining).` };
+    }
+    this.soundboardCooldowns.set(cooldownKey, now);
+
+    // Opportunistic cleanup to keep map bounded across long server lifetimes
+    if (this.soundboardCooldowns.size > 2000) {
+      const cutoff = now - 60_000;
+      for (const [k, v] of this.soundboardCooldowns.entries()) {
+        if (v < cutoff) this.soundboardCooldowns.delete(k);
+      }
+    }
+
+    const rawDuration = Number(payload?.durationMs);
+    const durationMs =
+      Number.isFinite(rawDuration) && rawDuration > 0
+        ? Math.min(15_000, Math.round(rawDuration))
+        : undefined;
+
+    room.lastActivityAt = now;
+    return {
+      ok: true,
+      event: {
+        id: generateEntityId('sb'),
+        roomId: room.id,
+        soundId,
+        soundboardId: soundboardId || 'community',
+        soundName,
+        audioUrl: payload.audioUrl.trim(),
+        durationMs,
+        participantId: sender.id,
+        participantName: sender.name,
+        timestamp: now
       }
     };
   }
@@ -1421,6 +1580,10 @@ export class RoomService {
       lockWhenStarted?: boolean;
       autoFullscreenOnJoin?: boolean;
       locked?: boolean;
+      soundboardsEnabled?: boolean;
+      soundboardPermission?: WatchPartySoundboardPermission;
+      soundboardCooldownSeconds?: number;
+      roomTheme?: WatchPartyRoomTheme;
     }
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
     const room = await this.getRoomOrLoad(roomId);
@@ -1481,6 +1644,34 @@ export class RoomService {
     }
     if (typeof updates.autoFullscreenOnJoin === 'boolean') {
       room.settings.autoFullscreenOnJoin = updates.autoFullscreenOnJoin;
+    }
+    if (typeof updates.soundboardsEnabled === 'boolean') {
+      room.settings.soundboardsEnabled = updates.soundboardsEnabled;
+    }
+    if (
+      updates.soundboardPermission === 'everyone' ||
+      updates.soundboardPermission === 'hosts_only' ||
+      updates.soundboardPermission === 'disabled'
+    ) {
+      room.settings.soundboardPermission = updates.soundboardPermission;
+      room.settings.permissions.soundboardPermission = updates.soundboardPermission;
+    }
+    if (updates.soundboardCooldownSeconds !== undefined) {
+      const parsed = Number(updates.soundboardCooldownSeconds);
+      if (Number.isFinite(parsed)) {
+        room.settings.soundboardCooldownSeconds = Math.max(1, Math.min(30, Math.round(parsed)));
+      }
+    }
+    const allowedThemes: WatchPartyRoomTheme[] = [
+      'midnight',
+      'cinema',
+      'aurora',
+      'minimal',
+      'cosmic',
+      'velvet'
+    ];
+    if (updates.roomTheme && allowedThemes.includes(updates.roomTheme)) {
+      room.settings.roomTheme = updates.roomTheme;
     }
     if (typeof updates.locked === 'boolean' && room.status !== 'ENDED') {
       room.status = updates.locked ? 'LOCKED' : room.playbackState.playing ? 'LIVE' : 'OPEN';
