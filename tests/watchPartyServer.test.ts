@@ -380,7 +380,12 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
     });
     assert.equal(rejoinBanned.status, 403);
 
-    // Cleanup sweep removes expired rooms
+    // Leave the room before simulating expiry: occupied rooms must be protected.
+    const hostLeaveAck = await emitAck(hostSock, 'room:leave', { roomId });
+    assert.equal(hostLeaveAck.ok, true);
+    hostSock.disconnect();
+
+    // Cleanup sweep removes expired empty rooms
     const roomInternal = await server.roomStore.getById(roomId);
     assert.ok(roomInternal);
     roomInternal.expiresAt = Date.now() - 1000;
