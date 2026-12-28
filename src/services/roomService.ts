@@ -10,6 +10,7 @@ import {
   JoinRoomInput
 } from '../types/participant.js';
 import {
+  WatchPartyAdminRoomSummary,
   WatchPartyChatMessage,
   WatchPartyChatReplyRef,
   WatchPartyCustomEmojiToken,
@@ -71,12 +72,96 @@ export class RoomService {
   private recentCommandIds: Map<string, string[]> = new Map();
   private soundboardCooldowns: Map<string, number> = new Map();
   private roomLocks: Map<string, Promise<unknown>> = new Map();
+  private expiredTombstones: Map<
+    string,
+    {
+      id: string;
+      roomCode: string;
+      partyName: string;
+      hostName: string;
+      hostSupabaseUserId?: string;
+      hostIsGuest: boolean;
+      privacy: WatchPartyRoomInternal['privacy'];
+      status: 'EXPIRED' | 'ENDED';
+      content: WatchPartyRoomInternal['content'];
+      selectedServer: WatchPartyRoomInternal['selectedServer'];
+      maxParticipants: number;
+      createdAt: string;
+      updatedAt: string;
+      lastActivityAt: number;
+      lastActiveAt: number;
+      expiredAt: string;
+      expirationReason: string;
+      expiresAt: number;
+    }
+  > = new Map();
   private listeners: RoomServiceEventListener = {};
 
   constructor(
     private readonly store: IRoomStore,
     private readonly repository: SupabaseWatchPartyRepository = supabaseWatchPartyRepository
   ) {}
+
+  private touchPresence(room: WatchPartyRoomInternal, now = Date.now()): void {
+    room.lastActiveAt = now;
+    if (room.participants.length > 0) {
+      const env = getEnvironment();
+      room.expiresAt = Math.max(room.expiresAt, now + env.roomTtlMs);
+    }
+  }
+
+  private touchMeaningfulActivity(room: WatchPartyRoomInternal, now = Date.now()): void {
+    room.lastActivityAt = now;
+    room.lastActiveAt = now;
+    if (room.participants.length > 0) {
+      const env = getEnvironment();
+      room.expiresAt = Math.max(room.expiresAt, now + env.roomTtlMs);
+    }
+  }
+
+  private recordExpiredTombstone(
+    room: WatchPartyRoomInternal,
+    status: 'EXPIRED' | 'ENDED',
+    expiredAt: string,
+    reason: string
+  ): void {
+    if (this.expiredTombstones.size >= 500) {
+      const firstKey = this.expiredTombstones.keys().next().value;
+      if (firstKey) this.expiredTombstones.delete(firstKey);
+    }
+    this.expiredTombstones.set(room.id, {
+      id: room.id,
+      roomCode: room.roomCode,
+      partyName: room.partyName,
+      hostName: room.hostName,
+      hostSupabaseUserId: room.hostSupabaseUserId,
+      hostIsGuest: Boolean(room.hostIsGuest),
+      privacy: room.privacy,
+      status,
+      content: room.content,
+      selectedServer: room.selectedServer,
+      maxParticipants: room.settings.maxParticipants,
+      createdAt: room.createdAt,
+      updatedAt: expiredAt,
+      lastActivityAt: room.lastActivityAt,
+      lastActiveAt: room.lastActiveAt || room.lastActivityAt,
+      expiredAt,
+      expirationReason: reason,
+      expiresAt: room.expiresAt
+    });
+  }
+
+  private findTombstoneByCodeOrId(codeOrId: string) {
+    const clean = codeOrId.trim();
+    if (!clean) return null;
+    const direct = this.expiredTombstones.get(clean);
+    if (direct) return direct;
+    const upper = clean.toUpperCase();
+    for (const entry of this.expiredTombstones.values()) {
+      if (entry.roomCode.toUpperCase() === upper) return entry;
+    }
+    return null;
+  }
 
   private async withRoomLock<T>(roomKey: string, task: () => Promise<T>): Promise<T> {
     const prev = this.roomLocks.get(roomKey) || Promise.resolve();
@@ -161,7 +246,11 @@ export class RoomService {
       customCode: room.roomCode,
       selectedServer: room.selectedServer,
       createdAt: room.createdAt,
-      updatedAt: room.updatedAt
+      updatedAt: room.updatedAt,
+      lastActivityAt: room.lastActivityAt,
+      lastActiveAt: room.lastActiveAt,
+      expiredAt: room.expiredAt || null,
+      expirationReason: room.expirationReason || null
     };
   }
 
@@ -210,7 +299,13 @@ export class RoomService {
     }
 
     return Array.from(byId.values())
-      .filter((r) => r.privacy === 'public' && r.status !== 'ENDED' && r.status !== 'CANCELLED')
+      .filter(
+        (r) =>
+          r.privacy === 'public' &&
+          r.status !== 'ENDED' &&
+          r.status !== 'CANCELLED' &&
+          r.status !== 'EXPIRED'
+      )
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
       .slice(0, 100)
       .map((r) => this.toPublicSummary(r));
@@ -228,6 +323,9 @@ export class RoomService {
 
   async getPreviewByCodeOrId(codeOrId: string): Promise<{
     exists: boolean;
+    expired?: boolean;
+    expiredAt?: string | null;
+    expirationReason?: string | null;
     id?: string;
     roomCode?: string;
     partyName?: string;
@@ -248,10 +346,43 @@ export class RoomService {
     permissions?: WatchPartyPermissions;
   }> {
     const room = await this.getRoomOrLoad(codeOrId);
-    if (!room) return { exists: false };
+    if (!room) {
+      const tombstone = this.findTombstoneByCodeOrId(codeOrId);
+      if (tombstone) {
+        return {
+          exists: true,
+          expired: true,
+          expiredAt: tombstone.expiredAt,
+          expirationReason: tombstone.expirationReason,
+          id: tombstone.id,
+          roomCode: tombstone.roomCode,
+          partyName: tombstone.partyName,
+          hostName: tombstone.hostName,
+          privacy: tombstone.privacy,
+          status: tombstone.status,
+          participantCount: 0,
+          maxParticipants: tombstone.maxParticipants,
+          selectedServer: tombstone.selectedServer,
+          content: tombstone.content
+        };
+      }
+      return { exists: false };
+    }
+
+    const isExpiredOrEnded =
+      room.status === 'EXPIRED' || room.status === 'ENDED' || room.status === 'CANCELLED';
 
     return {
       exists: true,
+      expired: isExpiredOrEnded,
+      expiredAt: room.expiredAt || room.endedAt || null,
+      expirationReason:
+        room.expirationReason ||
+        (room.status === 'EXPIRED'
+          ? 'This Watch Party room automatically expired after 24 hours of inactivity.'
+          : room.status === 'ENDED'
+          ? 'This Watch Party room has ended.'
+          : null),
       id: room.id,
       roomCode: room.roomCode,
       partyName: room.partyName,
@@ -481,7 +612,10 @@ export class RoomService {
       createdAt: nowIso,
       updatedAt: nowIso,
       lastActivityAt: now,
+      lastActiveAt: now,
       emptySince: null,
+      expiredAt: null,
+      expirationReason: null,
       expiresAt: now + env.roomTtlMs
     };
 
@@ -556,6 +690,15 @@ export class RoomService {
 
     const initialRoom = await this.getRoomOrLoad(codeOrId);
     if (!initialRoom) {
+      const tombstone = this.findTombstoneByCodeOrId(codeOrId);
+      if (tombstone) {
+        return {
+          status: 'ended',
+          error:
+            tombstone.expirationReason ||
+            'This Watch Party room has expired due to inactivity and is no longer available.'
+        };
+      }
       return { status: 'error', error: 'Watch Party room not found or expired.' };
     }
 
@@ -565,6 +708,14 @@ export class RoomService {
         return { status: 'error', error: 'Watch Party room not found or expired.' };
       }
 
+      if (room.status === 'EXPIRED') {
+        return {
+          status: 'ended',
+          error:
+            room.expirationReason ||
+            'This Watch Party room has expired after 24 hours of inactivity.'
+        };
+      }
       if (room.status === 'ENDED' || room.status === 'CANCELLED') {
         return { status: 'ended', error: 'This Watch Party has already ended.' };
       }
@@ -690,7 +841,7 @@ export class RoomService {
       this.recomputeAgeCeiling(room);
       room.emptySince = null;
       room.updatedAt = nowIso;
-      room.lastActivityAt = now;
+      this.touchMeaningfulActivity(room, now);
 
       const { token, expiresAt } = issueRoomSessionToken({
         participantId: existingParticipant.id,
@@ -748,7 +899,7 @@ export class RoomService {
         room.waitingRoom.push(participant);
       }
       room.updatedAt = nowIso;
-      room.lastActivityAt = now;
+      this.touchMeaningfulActivity(room, now);
 
       const { token, expiresAt } = issueRoomSessionToken({
         participantId: participant.id,
@@ -801,7 +952,7 @@ export class RoomService {
     };
     room.chat = [...room.chat.slice(-99), joinSystemMsg];
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    this.touchMeaningfulActivity(room, now);
 
     const { token, expiresAt } = issueRoomSessionToken({
       participantId: participant.id,
@@ -840,18 +991,22 @@ export class RoomService {
 
   async attachSocket(roomId: string, participantId: string, socketId: string): Promise<WatchPartyRoomSnapshot | null> {
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return null;
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED' || room.status === 'CANCELLED') {
+      return null;
+    }
 
+    const now = Date.now();
     this.clearParticipantGraceTimer(room.id, participantId);
     const participant = room.participants.find((p) => p.id === participantId);
     if (participant) {
       participant.socketId = socketId;
       participant.status = 'connected';
-      participant.lastSeenAt = Date.now();
+      participant.lastSeenAt = now;
       if (room.hostId === participantId) {
         this.clearHostGraceTimer(room.id);
       }
       room.emptySince = null;
+      this.touchPresence(room, now);
       await this.store.save(room);
       await this.repository.upsertMember(room.id, participant);
       await this.repository.updateSessionSocket(room.id, participantId, socketId, 'active');
@@ -860,7 +1015,8 @@ export class RoomService {
     const waiting = room.waitingRoom.find((p) => p.id === participantId);
     if (waiting) {
       waiting.socketId = socketId;
-      waiting.lastSeenAt = Date.now();
+      waiting.lastSeenAt = now;
+      this.touchPresence(room, now);
       await this.store.save(room);
       await this.repository.updateSessionSocket(room.id, participantId, socketId, 'active');
     }
@@ -873,17 +1029,19 @@ export class RoomService {
     graceStarted?: boolean;
   }> {
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return {};
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED') return {};
 
     const participant = room.participants.find((p) => p.id === participantId);
     if (!participant || (participant.socketId && participant.socketId !== socketId)) {
       return {};
     }
 
+    const now = Date.now();
     participant.socketId = null;
     participant.status = 'reconnecting';
     participant.isSpeaking = false;
-    participant.lastSeenAt = Date.now();
+    participant.lastSeenAt = now;
+    this.touchPresence(room, now);
     await this.store.save(room);
     await this.repository.upsertMember(room.id, participant);
     await this.repository.updateSessionSocket(room.id, participantId, null, 'active');
@@ -916,7 +1074,7 @@ export class RoomService {
     hostChanged?: { newHostId: string; newHostName: string; previousHostId: string };
   }> {
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return {};
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED') return {};
 
     this.clearParticipantGraceTimer(room.id, participantId);
     const departing = room.participants.find((p) => p.id === participantId);
@@ -946,7 +1104,7 @@ export class RoomService {
       room.emptySince = now;
       room.playbackState.playing = false;
       room.updatedAt = nowIso;
-      room.lastActivityAt = now;
+      this.touchPresence(room, now);
       await this.store.save(room);
       await this.repository.updateRoomState(room);
       if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
@@ -968,7 +1126,7 @@ export class RoomService {
 
     this.recomputeAgeCeiling(room);
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    this.touchPresence(room, now);
     await this.store.save(room);
     await this.repository.updateRoomState(room);
     if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
@@ -983,7 +1141,7 @@ export class RoomService {
   private async finalizeHostDisconnect(roomId: string, hostId: string): Promise<void> {
     this.hostGraceTimers.delete(roomId);
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return;
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED') return;
     const host = room.participants.find((p) => p.id === hostId);
     if (host && host.status === 'connected' && host.socketId) return;
 
@@ -998,6 +1156,7 @@ export class RoomService {
       room.emptySince = now;
       room.playbackState.playing = false;
       room.updatedAt = nowIso;
+      this.touchPresence(room, now);
       await this.store.save(room);
       await this.repository.updateRoomState(room);
       if (room.privacy === 'public') this.listeners.onPublicDirectoryChanged?.();
@@ -1007,7 +1166,7 @@ export class RoomService {
     const promoted = await this.promoteNextHost(room, hostId, 'host_disconnected_grace_expired');
     this.recomputeAgeCeiling(room);
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    this.touchPresence(room, now);
     await this.store.save(room);
     await this.repository.updateRoomState(room);
 
@@ -1028,7 +1187,7 @@ export class RoomService {
   private async finalizeParticipantDisconnect(roomId: string, participantId: string): Promise<void> {
     this.participantGraceTimers.delete(`${roomId}:${participantId}`);
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return;
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED') return;
     const p = room.participants.find((item) => item.id === participantId);
     if (!p || (p.status === 'connected' && p.socketId)) return;
 
@@ -1050,6 +1209,7 @@ export class RoomService {
       }
     ];
     room.updatedAt = nowIso;
+    this.touchPresence(room, now);
     await this.store.save(room);
     await this.repository.markMemberLeft(room.id, participantId, 'timed_out');
     await this.repository.updateSessionSocket(room.id, participantId, null, 'ended');
@@ -1139,7 +1299,9 @@ export class RoomService {
   > {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
-    if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
+    if (room.status === 'ENDED' || room.status === 'EXPIRED' || room.status === 'CANCELLED') {
+      return { ok: false, error: room.expirationReason || 'Watch Party has ended.' };
+    }
 
     const actor = room.participants.find((p) => p.id === actorId);
     if (!actor) return { ok: false, error: 'Only joined room participants can access playback.' };
@@ -1234,8 +1396,14 @@ export class RoomService {
     room.playbackState.updatedById = actor.id;
     room.playbackState.commandId = commandId;
     actor.currentPlaybackTime = cleanTime;
+    actor.lastSeenAt = now;
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    if (input.action === 'heartbeat' || input.action === 'buffer') {
+      // Background heartbeats & buffer checks keep presence fresh without extending the 24h inactivity expiration timer
+      this.touchPresence(room, now);
+    } else {
+      this.touchMeaningfulActivity(room, now);
+    }
 
     // Track bounded command history per room to prevent duplicate echo rebroadcasts
     const updatedSeen = [...(this.recentCommandIds.get(room.id) || []), commandId].slice(-100);
@@ -1302,7 +1470,9 @@ export class RoomService {
   ): Promise<{ ok: true; message: WatchPartyChatMessage } | { ok: false; error: string }> {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
-    if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
+    if (room.status === 'ENDED' || room.status === 'EXPIRED' || room.status === 'CANCELLED') {
+      return { ok: false, error: room.expirationReason || 'Watch Party has ended.' };
+    }
     if (!room.settings.chatAvailable) return { ok: false, error: 'Chat is disabled by the host.' };
 
     const sender = room.participants.find((p) => p.id === senderId);
@@ -1376,7 +1546,7 @@ export class RoomService {
     const deduped = room.chat.filter((m) => m.id !== persistedMsg.id);
     room.chat = [...deduped, persistedMsg].slice(-100);
     room.updatedAt = persistedMsg.createdAt;
-    room.lastActivityAt = now;
+    this.touchMeaningfulActivity(room, now);
     await this.store.save(room);
 
     const { senderSupabaseUserId: _suid, senderProfileId: _spid, ...publicMsg } = persistedMsg;
@@ -1420,6 +1590,7 @@ export class RoomService {
       : undefined;
 
     room.lastActivityAt = Date.now();
+    room.lastActiveAt = room.lastActivityAt;
     return {
       ok: true,
       reaction: {
@@ -1447,7 +1618,9 @@ export class RoomService {
   ): Promise<{ ok: true; event: SoundboardPlayBroadcast } | { ok: false; error: string }> {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
-    if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
+    if (room.status === 'ENDED' || room.status === 'EXPIRED' || room.status === 'CANCELLED') {
+      return { ok: false, error: room.expirationReason || 'Watch Party has ended.' };
+    }
 
     const sender = room.participants.find((p) => p.id === participantId);
     if (!sender) return { ok: false, error: 'You are not a participant in this room.' };
@@ -1498,7 +1671,7 @@ export class RoomService {
         ? Math.min(15_000, Math.round(rawDuration))
         : undefined;
 
-    room.lastActivityAt = now;
+    this.touchMeaningfulActivity(room, now);
     return {
       ok: true,
       event: {
@@ -1673,13 +1846,13 @@ export class RoomService {
     if (updates.roomTheme && allowedThemes.includes(updates.roomTheme)) {
       room.settings.roomTheme = updates.roomTheme;
     }
-    if (typeof updates.locked === 'boolean' && room.status !== 'ENDED') {
+    if (typeof updates.locked === 'boolean' && room.status !== 'ENDED' && room.status !== 'EXPIRED') {
       room.status = updates.locked ? 'LOCKED' : room.playbackState.playing ? 'LIVE' : 'OPEN';
       room.lockedAt = updates.locked ? nowIso : null;
     }
 
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    this.touchMeaningfulActivity(room, now);
     await this.store.save(room);
     await this.repository.updateRoomState(room);
     this.listeners.onPublicDirectoryChanged?.();
@@ -1911,10 +2084,11 @@ export class RoomService {
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.hostId !== actorId) return { ok: false, error: 'Only the host can end this Watch Party.' };
 
-    this.clearHostGraceTimer(room.id);
+    this.clearRoomTimers(room.id);
     const nowIso = new Date().toISOString();
     room.status = 'ENDED';
     room.endedAt = nowIso;
+    room.expirationReason = 'Ended by host';
     room.playbackState.playing = false;
     room.updatedAt = nowIso;
     await this.store.save(room);
@@ -2022,7 +2196,7 @@ export class RoomService {
     }
 
     room.updatedAt = nowIso;
-    room.lastActivityAt = now;
+    this.touchMeaningfulActivity(room, now);
     await this.store.save(room);
     await this.repository.updateRoomState(room);
 
@@ -2200,8 +2374,236 @@ export class RoomService {
 
   async isParticipantInRoom(roomId: string, participantId: string): Promise<boolean> {
     const room = await this.getRoomOrLoad(roomId);
-    if (!room || room.status === 'ENDED') return false;
+    if (!room || room.status === 'ENDED' || room.status === 'EXPIRED' || room.status === 'CANCELLED') {
+      return false;
+    }
     return room.participants.some((p) => p.id === participantId);
+  }
+
+  async expireOrRemoveRoom(params: {
+    roomId: string;
+    status: 'EXPIRED' | 'ENDED';
+    reason: string;
+    force?: boolean;
+    now?: number;
+  }): Promise<{
+    ok: boolean;
+    removed: boolean;
+    alreadyGone?: boolean;
+    participantsAtCheck: number;
+    room?: WatchPartyRoomInternal;
+    error?: string;
+  }> {
+    const now = params.now ?? Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    return this.withRoomLock(params.roomId, async () => {
+      const room = await this.getRoomOrLoad(params.roomId);
+      if (!room) {
+        return {
+          ok: true,
+          removed: false,
+          alreadyGone: true,
+          participantsAtCheck: 0
+        };
+      }
+
+      const activeCount = room.participants.length + room.waitingRoom.length;
+      if (!params.force && activeCount > 0) {
+        return {
+          ok: true,
+          removed: false,
+          participantsAtCheck: activeCount,
+          room
+        };
+      }
+
+      this.clearRoomTimers(room.id);
+
+      const env = getEnvironment();
+      const persistRes = await this.repository.markRoomExpiredAndCleanTemporaryData({
+        roomId: room.id,
+        roomCode: room.roomCode,
+        partyName: room.partyName,
+        hostSupabaseUserId: room.hostSupabaseUserId,
+        status: params.status,
+        reason: params.reason,
+        endedAtIso: room.endedAt || nowIso,
+        expiredAtIso: nowIso,
+        inactivityHours: Math.max(1, Math.round(env.inactivityExpirationMs / 3600_000))
+      });
+
+      if (!persistRes.ok) {
+        return {
+          ok: false,
+          removed: false,
+          participantsAtCheck: activeCount,
+          room,
+          error: persistRes.error || 'Failed to persist Watch Party cleanup to database.'
+        };
+      }
+
+      room.status = params.status;
+      room.endedAt = room.endedAt || nowIso;
+      room.expiredAt = nowIso;
+      room.expirationReason = params.reason;
+      room.playbackState.playing = false;
+      room.participants = [];
+      room.waitingRoom = [];
+      room.updatedAt = nowIso;
+
+      this.recordExpiredTombstone(room, params.status, nowIso, params.reason);
+      await this.store.delete(room.id);
+
+      this.listeners.onRoomEnded?.({
+        roomId: room.id,
+        reason: params.reason
+      });
+      if (room.privacy === 'public') {
+        this.listeners.onPublicDirectoryChanged?.();
+      }
+
+      return {
+        ok: true,
+        removed: true,
+        participantsAtCheck: activeCount,
+        room
+      };
+    });
+  }
+
+  async listAdminRooms(now = Date.now()): Promise<WatchPartyAdminRoomSummary[]> {
+    const env = getEnvironment();
+    const byId = new Map<string, WatchPartyAdminRoomSummary>();
+
+    const mapRoom = (room: {
+      id: string;
+      roomCode: string;
+      partyName: string;
+      hostId?: string;
+      hostName: string;
+      hostSupabaseUserId?: string;
+      hostIsGuest?: boolean;
+      privacy: WatchPartyRoomInternal['privacy'];
+      status: WatchPartyRoomInternal['status'];
+      participantCount?: number;
+      waitingCount?: number;
+      maxParticipants?: number;
+      selectedServer: WatchPartyRoomInternal['selectedServer'];
+      content: WatchPartyRoomInternal['content'];
+      createdAt: string;
+      updatedAt: string;
+      lastActivityAt: number;
+      lastActiveAt: number;
+      emptySince?: number | null;
+      expiredAt?: string | null;
+      expirationReason?: string | null;
+      expiresAt: number;
+    }): WatchPartyAdminRoomSummary => {
+      const pCount = room.participantCount ?? 0;
+      const wCount = room.waitingCount ?? 0;
+      const totalActive = pCount + wCount;
+      const isTerminal =
+        room.status === 'EXPIRED' || room.status === 'ENDED' || room.status === 'CANCELLED';
+      const inactivityElapsedMs = Math.max(0, now - (room.lastActivityAt || Date.parse(room.updatedAt) || now));
+      const deadlineAt = (room.lastActivityAt || now) + env.inactivityExpirationMs;
+      const timeRemainingMs = isTerminal
+        ? 0
+        : totalActive > 0
+        ? null
+        : Math.max(0, deadlineAt - now);
+      const isAbandoned = !isTerminal && totalActive === 0;
+      const isEligibleForCleanup =
+        !isTerminal && totalActive === 0 && inactivityElapsedMs >= env.inactivityExpirationMs;
+
+      return {
+        id: room.id,
+        roomCode: room.roomCode,
+        partyName: room.partyName,
+        hostId: room.hostId || 'host',
+        hostName: room.hostName,
+        hostSupabaseUserId: room.hostSupabaseUserId,
+        hostIsGuest: Boolean(room.hostIsGuest),
+        privacy: room.privacy,
+        status: room.status,
+        participantCount: pCount,
+        waitingCount: wCount,
+        maxParticipants: room.maxParticipants || env.maxRoomCapacity,
+        selectedServer: room.selectedServer,
+        content: room.content,
+        createdAt: room.createdAt,
+        updatedAt: room.updatedAt,
+        lastActivityAt: room.lastActivityAt,
+        lastActiveAt: room.lastActiveAt || room.lastActivityAt,
+        emptySince: room.emptySince ?? null,
+        expiredAt: room.expiredAt || null,
+        expirationReason: room.expirationReason || null,
+        expiresAt: room.expiresAt,
+        inactivityElapsedMs,
+        timeRemainingMs,
+        isAbandoned,
+        isEligibleForCleanup
+      };
+    };
+
+    const storeRooms = await this.store.listAll();
+    for (const r of storeRooms) {
+      byId.set(
+        r.id,
+        mapRoom({
+          ...r,
+          participantCount: r.participants.length,
+          waitingCount: r.waitingRoom.length,
+          maxParticipants: r.settings.maxParticipants
+        })
+      );
+    }
+
+    if (this.repository.isEnabled()) {
+      const dbRooms = await this.repository.listRoomsForAdminCleanup(300);
+      for (const r of dbRooms) {
+        if (!byId.has(r.id)) {
+          byId.set(
+            r.id,
+            mapRoom({
+              ...r,
+              participantCount: r.participants.length,
+              waitingCount: r.waitingRoom.length,
+              maxParticipants: r.settings.maxParticipants
+            })
+          );
+        }
+      }
+    }
+
+    for (const tomb of this.expiredTombstones.values()) {
+      if (!byId.has(tomb.id)) {
+        byId.set(
+          tomb.id,
+          mapRoom({
+            ...tomb,
+            participantCount: 0,
+            waitingCount: 0
+          })
+        );
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.participantCount !== b.participantCount) return b.participantCount - a.participantCount;
+      return b.lastActivityAt - a.lastActivityAt;
+    });
+  }
+
+  private clearRoomTimers(roomId: string): void {
+    this.clearHostGraceTimer(roomId);
+    const prefix = `${roomId}:`;
+    for (const [key, timer] of this.participantGraceTimers.entries()) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.participantGraceTimers.delete(key);
+      }
+    }
   }
 
   private recomputeAgeCeiling(room: WatchPartyRoomInternal): void {
