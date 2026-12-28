@@ -48,6 +48,20 @@ export interface QuickReactionBroadcast {
   id: string;
   roomId: string;
   emoji: string;
+  customEmojiUrl?: string;
+  participantId: string;
+  participantName: string;
+  timestamp: number;
+}
+
+export interface SoundboardPlayBroadcast {
+  id: string;
+  roomId: string;
+  soundId: string;
+  soundboardId: string;
+  soundName: string;
+  audioUrl: string;
+  durationMs?: number;
   participantId: string;
   participantName: string;
   timestamp: number;
@@ -74,6 +88,7 @@ export interface ServerToClientEvents {
   'room:playback_sync': (payload: PlaybackSyncEventPayload) => void;
   'room:chat_message': (message: WatchPartyChatMessage) => void;
   'room:reaction': (reaction: QuickReactionBroadcast) => void;
+  'room:soundboard_play': (payload: SoundboardPlayBroadcast) => void;
   'room:permissions_updated': (permissions: WatchPartyPermissions) => void;
   'room:settings_updated': (settings: WatchPartySettings) => void;
   'room:host_changed': (payload: {

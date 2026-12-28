@@ -16,11 +16,15 @@ export interface WatchPartyContentSummary {
   certification?: string;
 }
 
+export type WatchPartyRoomTheme = 'midnight' | 'cinema' | 'aurora' | 'minimal' | 'cosmic' | 'velvet';
+export type WatchPartySoundboardPermission = 'everyone' | 'hosts_only' | 'disabled';
+
 export interface WatchPartyPermissions {
   globalMicAllowed: boolean;
   globalCameraAllowed: boolean;
   hostApprovalRequired: boolean;
   followersCanControlPlayback: boolean;
+  soundboardPermission?: WatchPartySoundboardPermission;
 }
 
 export interface WatchPartyPlaybackState {
@@ -40,6 +44,20 @@ export interface WatchPartyPlaybackState {
   selectedServer: 'cinesrc' | 'vidzen' | 'moviesapi';
 }
 
+export interface WatchPartyChatReplyRef {
+  messageId: string;
+  senderName: string;
+  preview: string;
+}
+
+export interface WatchPartyCustomEmojiToken {
+  id?: string;
+  shortcode: string;
+  imageUrl: string;
+  name?: string;
+  animated?: boolean;
+}
+
 export interface WatchPartyChatMessage {
   id: string;
   senderId: string;
@@ -53,6 +71,8 @@ export interface WatchPartyChatMessage {
   message: string;
   messageType?: 'chat' | 'system';
   isSpoiler?: boolean;
+  replyTo?: WatchPartyChatReplyRef;
+  customEmojis?: WatchPartyCustomEmojiToken[];
   createdAt: string;
 }
 
@@ -113,6 +133,10 @@ export interface WatchPartySettings {
   chatAvailable: boolean;
   publicDiscovery: boolean;
   autoFullscreenOnJoin?: boolean;
+  soundboardsEnabled?: boolean;
+  soundboardPermission?: WatchPartySoundboardPermission;
+  soundboardCooldownSeconds?: number;
+  roomTheme?: WatchPartyRoomTheme;
   customCode: string;
   customLink: string;
   defaultServer: 'cinesrc' | 'vidzen' | 'moviesapi';
