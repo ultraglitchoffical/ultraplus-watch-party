@@ -73,11 +73,13 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
     const provRes = await fetch(`${baseUrl}/api/providers`);
     assert.equal(provRes.status, 200);
     const provData = (await provRes.json()) as any;
-    const vidzen = provData.providers.find((p: any) => p.id === 'vidzen');
     const cinesrc = provData.providers.find((p: any) => p.id === 'cinesrc');
+    const vidzen = provData.providers.find((p: any) => p.id === 'vidzen');
     const cinezo = provData.providers.find((p: any) => p.id === 'cinezo');
+    assert.equal(provData.providers[0].id, 'cinesrc');
+    assert.equal(cinesrc.supportsWatchPartySync, true);
+    assert.equal(cinesrc.supportsEpisodeTransitions, true);
     assert.equal(vidzen.supportsWatchPartySync, true);
-    assert.equal(cinesrc.supportsWatchPartySync, false);
     assert.equal(cinezo.supportsWatchPartySync, false);
 
     const iceRes = await fetch(`${baseUrl}/api/ice-servers?participantId=guest_abc`);
@@ -101,6 +103,7 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
     });
     assert.equal(pubRes.status, 201);
     const pubData = (await pubRes.json()) as any;
+    assert.equal(pubData.room.selectedServer, 'vidzen');
     assert.match(pubData.room.roomCode, /^WP-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
     assert.ok(pubData.sessionToken.startsWith('wp_tok_v1.'));
 
@@ -303,6 +306,8 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
       })
     });
     const hostData = (await createRes.json()) as any;
+    assert.equal(hostData.room.selectedServer, 'cinesrc');
+    assert.equal(hostData.room.playbackState.providerId, 'cinesrc');
     const roomId = hostData.room.id;
 
     const guestRes = await fetch(`${baseUrl}/api/rooms/${hostData.room.roomCode}/join`, {
@@ -324,6 +329,36 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
     });
     assert.equal(admitAck.ok, true);
     await admittedPromise;
+
+    // CineSRC TV episode_change: unauthorized viewer blocked, host broadcasts new episode & updates late-joiner state
+    const deniedEp = await emitAck(waitSock, 'playback:command', {
+      roomId,
+      action: 'episode_change',
+      seasonNumber: 2,
+      episodeNumber: 4,
+      time: 0
+    });
+    assert.equal(deniedEp.ok, false);
+
+    const epSyncPromise = waitForEvent(waitSock, 'room:playback_sync');
+    const hostEpAck = await emitAck(hostSock, 'playback:command', {
+      roomId,
+      action: 'episode_change',
+      seasonNumber: 2,
+      episodeNumber: 4,
+      time: 0
+    });
+    assert.equal(hostEpAck.ok, true);
+    const epSyncEvent = await epSyncPromise;
+    assert.equal(epSyncEvent.action, 'episode_change');
+    assert.equal(epSyncEvent.seasonNumber, 2);
+    assert.equal(epSyncEvent.episodeNumber, 4);
+    assert.equal(epSyncEvent.time, 0);
+
+    const roomAfterEp = await server.roomStore.getById(roomId);
+    assert.equal(roomAfterEp?.playbackState.seasonNumber, 2);
+    assert.equal(roomAfterEp?.playbackState.episodeNumber, 4);
+    assert.equal(roomAfterEp?.selectedServer, 'cinesrc');
 
     const kickedPromise = waitForEvent(waitSock, 'room:participant_kicked');
     const kickAck = await emitAck(hostSock, 'room:kick', {
@@ -441,4 +476,342 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
       getEnvironment(true);
     }
   });
+
+  await t.test('7. Watch Party 2.0: 1000-person capacity, concurrent join lock, avatar validation & directory summary', async () => {
+    const validPresetAvatar = 'preset:cobalt';
+    const validRasterAvatar =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const dangerousSvgAvatar = 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIj48L3N2Zz4=';
+
+    // 1. Create room with 1,000 capacity + preset host avatar + verify sanitization blocks SVG XSS
+    const create1kRes = await fetch(`${baseUrl}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        partyName: 'Mega Arena Premiere 1000',
+        privacy: 'public',
+        maxParticipants: 1000,
+        server: 'vidzen',
+        host: {
+          name: 'Arena Host',
+          isGuest: true,
+          avatar: validPresetAvatar
+        },
+        content: { tmdbId: 27205, type: 'movie', title: 'Inception' }
+      })
+    });
+    assert.equal(create1kRes.status, 201);
+    const arenaData = (await create1kRes.json()) as any;
+    assert.equal(arenaData.room.settings.maxParticipants, 1000);
+    assert.equal(arenaData.room.participantCount, 1);
+    assert.equal(arenaData.participant.avatar, validPresetAvatar);
+
+    // SVG avatar silently stripped to undefined
+    const joinSvgRes = await fetch(`${baseUrl}/api/rooms/${arenaData.room.roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'XSS Tester',
+        isGuest: true,
+        avatar: dangerousSvgAvatar
+      })
+    });
+    assert.equal(joinSvgRes.status, 200);
+    const svgJoined = (await joinSvgRes.json()) as any;
+    assert.equal(svgJoined.participant.avatar, undefined);
+
+    // Valid raster base64 avatar preserved
+    const joinRasterRes = await fetch(`${baseUrl}/api/rooms/${arenaData.room.roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Raster Avatar Guest',
+        isGuest: true,
+        avatar: validRasterAvatar
+      })
+    });
+    assert.equal(joinRasterRes.status, 200);
+    const rasterJoined = (await joinRasterRes.json()) as any;
+    assert.equal(rasterJoined.participant.avatar, validRasterAvatar);
+    assert.equal(rasterJoined.room.participantCount, 3);
+
+    // Real-time public directory summary reflects actual public rooms + active viewers
+    const dirRes = await fetch(`${baseUrl}/api/rooms`);
+    assert.equal(dirRes.status, 200);
+    const dirJson = (await dirRes.json()) as any;
+    assert.ok(dirJson.summary);
+    assert.ok(dirJson.summary.totalRoomsOnline >= 1);
+    assert.ok(dirJson.summary.totalPeopleWatching >= 3);
+    const arenaSummary = dirJson.rooms.find((r: any) => r.id === arenaData.room.id);
+    assert.equal(arenaSummary.maxParticipants, 1000);
+    assert.equal(arenaSummary.participantCount, 3);
+
+    // Unauthenticated caller cannot spoof an existing authenticated member identity
+    const roomInternal = await server.roomStore.getById(arenaData.room.id);
+    assert.ok(roomInternal);
+    roomInternal.participants.push({
+      id: 'auth_real_member_1',
+      profileId: 'profile_real_1',
+      name: 'Verified ULTRA Member',
+      role: 'participant',
+      isHost: false,
+      isGuest: false,
+      joinedAt: new Date().toISOString(),
+      lastSeenAt: Date.now(),
+      status: 'connected',
+      isMuted: true,
+      isCameraOn: false,
+      micAllowedByHost: true,
+      cameraAllowedByHost: true
+    });
+    await server.roomStore.save(roomInternal);
+
+    const spoofRes = await fetch(`${baseUrl}/api/rooms/${arenaData.room.roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        participantId: 'auth_real_member_1',
+        name: 'Impostor',
+        isGuest: true
+      })
+    });
+    assert.equal(spoofRes.status, 200);
+    const spoofJson = (await spoofRes.json()) as any;
+    assert.ok(spoofJson.participant.id.startsWith('guest_'));
+    const untouchedMember = spoofJson.room.participants.find((p: any) => p.id === 'auth_real_member_1');
+    assert.equal(untouchedMember.name, 'Verified ULTRA Member');
+    assert.equal(untouchedMember.isGuest, false);
+
+    // Atomic concurrency capacity check: maxParticipants=2, 1 host already inside -> 2 simultaneous joins
+    const tightRes = await fetch(`${baseUrl}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        partyName: 'Two Seat Screening',
+        privacy: 'private',
+        maxParticipants: 2,
+        host: { name: 'Tight Host', isGuest: true },
+        content: { tmdbId: 603, type: 'movie', title: 'The Matrix' }
+      })
+    });
+    assert.equal(tightRes.status, 201);
+    const tightData = (await tightRes.json()) as any;
+
+    const [racerA, racerB] = await Promise.all([
+      fetch(`${baseUrl}/api/rooms/${tightData.room.roomCode}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Racer A', isGuest: true })
+      }),
+      fetch(`${baseUrl}/api/rooms/${tightData.room.roomCode}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Racer B', isGuest: true })
+      })
+    ]);
+    const statuses = [racerA.status, racerB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 403]);
+
+    // Screen sharing flag propagation via webrtc:media_state
+    const arenaHostSock = await connectRoomSocket(baseUrl, arenaData.room.id, arenaData.sessionToken);
+    const arenaGuestSock = await connectRoomSocket(baseUrl, arenaData.room.id, rasterJoined.sessionToken);
+    openSockets.push(arenaHostSock, arenaGuestSock);
+
+    const mediaStatePromise = waitForEvent(arenaGuestSock, 'webrtc:media_state');
+    const mediaAck = await emitAck(arenaHostSock, 'webrtc:media_state', {
+      roomId: arenaData.room.id,
+      isMuted: false,
+      isCameraOn: true,
+      isScreenSharing: true,
+      isSpeaking: true
+    });
+    assert.equal(mediaAck.ok, true);
+    const mediaPayload = await mediaStatePromise;
+    assert.equal(mediaPayload.participantId, arenaData.participant.id);
+    assert.equal(mediaPayload.isScreenSharing, true);
+    assert.equal(mediaPayload.isCameraOn, true);
+  });
+
+  await t.test('8. CineSRC Primary Sync Contract, 1000 Default Capacity, Dedup, Late Join, Reconnect & Env Toggles', async () => {
+    const {
+      isTrustedCineSRCOrigin,
+      buildCineSRCEmbedUrl
+    } = await import('../src/services/playback/cinesrcProtocol.js');
+
+    assert.equal(isTrustedCineSRCOrigin('https://cinesrc.st'), true);
+    assert.equal(isTrustedCineSRCOrigin('https://www.cinesrc.st'), false);
+    assert.equal(isTrustedCineSRCOrigin('https://evil.example.com'), false);
+    assert.ok(buildCineSRCEmbedUrl({ tmdbId: 157336, type: 'movie' }).startsWith('https://cinesrc.st/embed/movie/157336'));
+    assert.ok(buildCineSRCEmbedUrl({ tmdbId: 1396, type: 'tv', seasonNumber: 2, episodeNumber: 3 }).startsWith('https://cinesrc.st/embed/tv/1396?s=2&e=3'));
+
+    // /api/providers metadata & CineSRC primary status
+    const provRes = await fetch(`${baseUrl}/api/providers`);
+    assert.equal(provRes.status, 200);
+    const provData = (await provRes.json()) as any;
+    assert.equal(provData.defaultProvider, 'cinesrc');
+    assert.equal(provData.cinesrcWatchPartySync, true);
+    assert.equal(provData.maxParticipants, 1000);
+    const cinesrc = provData.providers.find((p: any) => p.id === 'cinesrc');
+    const vidzen = provData.providers.find((p: any) => p.id === 'vidzen');
+    assert.equal(cinesrc.supportsWatchPartySync, true);
+    assert.equal(cinesrc.role, 'primary');
+    assert.equal(cinesrc.isDefault, true);
+    assert.equal(cinesrc.trustedOrigin, 'https://cinesrc.st');
+    assert.equal(cinesrc.verificationStatus, 'adapter_implemented_external_unverified');
+    assert.equal(vidzen.supportsWatchPartySync, true);
+    assert.equal(vidzen.role, 'fallback');
+
+    // Newly created room omitting both server and maxParticipants defaults to cinesrc and 1000
+    const createRes = await fetch(`${baseUrl}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        partyName: 'CineSRC Default 1000 Room',
+        privacy: 'public',
+        host: { name: 'Host Clara', isGuest: true },
+        content: { tmdbId: 1396, type: 'tv', title: 'Breaking Bad' }
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as any;
+    assert.equal(created.room.selectedServer, 'cinesrc');
+    assert.equal(created.room.playbackState.providerId, 'cinesrc');
+    assert.equal(created.room.settings.maxParticipants, 1000);
+
+    const roomId = created.room.id;
+    const roomCode = created.room.roomCode;
+
+    // Guest A joins
+    const guestARes = await fetch(`${baseUrl}/api/rooms/${roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Viewer A', isGuest: true })
+    });
+    const guestA = (await guestARes.json()) as any;
+    const hostSock = await connectRoomSocket(baseUrl, roomId, created.sessionToken);
+    const guestASock = await connectRoomSocket(baseUrl, roomId, guestA.sessionToken);
+    openSockets.push(hostSock, guestASock);
+
+    // Play + duration broadcast
+    const playSyncPromise = waitForEvent(guestASock, 'room:playback_sync');
+    const playAck = await emitAck(hostSock, 'playback:command', {
+      roomId,
+      action: 'play',
+      time: 95,
+      duration: 2850,
+      commandId: 'cmd_unique_play_1'
+    });
+    assert.equal(playAck.ok, true);
+    const playEvt = await playSyncPromise;
+    assert.equal(playEvt.action, 'play');
+    assert.equal(playEvt.time, 95);
+    assert.equal(playEvt.duration, 2850);
+    const revAfterPlay = playEvt.revision;
+
+    // Duplicate commandId must be deduplicated (no revision bump, no rebroadcast)
+    let rebroadcastCount = 0;
+    const onDuplicate = () => { rebroadcastCount += 1; };
+    guestASock.on('room:playback_sync', onDuplicate);
+    const dupAck = await emitAck(hostSock, 'playback:command', {
+      roomId,
+      action: 'play',
+      time: 95,
+      duration: 2850,
+      commandId: 'cmd_unique_play_1'
+    });
+    assert.equal(dupAck.ok, true);
+    assert.equal((dupAck.data as any).revision, revAfterPlay);
+    await new Promise((r) => setTimeout(r, 150));
+    guestASock.off('room:playback_sync', onDuplicate);
+    assert.equal(rebroadcastCount, 0, 'Duplicate commandId must not rebroadcast');
+
+    // Seek + pause
+    const seekPromise = waitForEvent(guestASock, 'room:playback_sync');
+    await emitAck(hostSock, 'playback:command', { roomId, action: 'seek', time: 420, commandId: 'cmd_seek_1' });
+    const seekEvt = await seekPromise;
+    assert.equal(seekEvt.action, 'seek');
+    assert.equal(seekEvt.time, 420);
+
+    const pausePromise = waitForEvent(guestASock, 'room:playback_sync');
+    await emitAck(hostSock, 'playback:command', { roomId, action: 'pause', time: 420, commandId: 'cmd_pause_1' });
+    const pauseEvt = await pausePromise;
+    assert.equal(pauseEvt.action, 'pause');
+    assert.equal(pauseEvt.playbackState.playing, false);
+
+    // Late joiner receives exact room playback state & provider
+    const lateRes = await fetch(`${baseUrl}/api/rooms/${roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Late Joiner', isGuest: true })
+    });
+    const lateData = (await lateRes.json()) as any;
+    assert.equal(lateData.room.selectedServer, 'cinesrc');
+    assert.equal(lateData.room.playbackState.currentTime, 420);
+    assert.equal(lateData.room.playbackState.duration, 2850);
+    assert.equal(lateData.room.playbackState.playing, false);
+
+    // TV episode transition resets stale previous-episode duration cleanly
+    const epPromise = waitForEvent(guestASock, 'room:playback_sync');
+    await emitAck(hostSock, 'playback:command', {
+      roomId,
+      action: 'episode_change',
+      seasonNumber: 1,
+      episodeNumber: 2,
+      time: 0,
+      commandId: 'cmd_ep_2'
+    });
+    const epEvt = await epPromise;
+    assert.equal(epEvt.seasonNumber, 1);
+    assert.equal(epEvt.episodeNumber, 2);
+    assert.equal(epEvt.duration, 0);
+
+    // Reconnect snapshot reflects new episode & provider
+    guestASock.disconnect();
+    const reconnectedSock = await connectRoomSocket(baseUrl, roomId, guestA.sessionToken);
+    openSockets.push(reconnectedSock);
+    const rehydrated = await server.roomStore.getById(roomId);
+    assert.equal(rehydrated?.playbackState.seasonNumber, 1);
+    assert.equal(rehydrated?.playbackState.episodeNumber, 2);
+    assert.equal(rehydrated?.selectedServer, 'cinesrc');
+
+    // Env toggle tests: CINESRC_WATCH_PARTY_SYNC=false falls back to VidZen; MAX_PARTICIPANTS is honored
+    const prevFlag = process.env.CINESRC_WATCH_PARTY_SYNC;
+    const prevMax = process.env.MAX_PARTICIPANTS;
+    try {
+      process.env.CINESRC_WATCH_PARTY_SYNC = 'false';
+      process.env.MAX_PARTICIPANTS = '500';
+      const toggledEnv = getEnvironment(true);
+      assert.equal(toggledEnv.cinesrcWatchPartySync, false);
+      assert.equal(toggledEnv.maxRoomCapacity, 500);
+
+      const fallbackProvRes = await fetch(`${baseUrl}/api/providers`);
+      const fallbackProvData = (await fallbackProvRes.json()) as any;
+      assert.equal(fallbackProvData.defaultProvider, 'vidzen');
+      assert.equal(fallbackProvData.cinesrcWatchPartySync, false);
+      assert.equal(fallbackProvData.maxParticipants, 500);
+      assert.equal(fallbackProvData.providers.find((p: any) => p.id === 'cinesrc').supportsWatchPartySync, false);
+
+      const fallbackRoomRes = await fetch(`${baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          partyName: 'Fallback Room',
+          privacy: 'private',
+          host: { name: 'Fallback Host', isGuest: true },
+          content: { tmdbId: 603, type: 'movie', title: 'The Matrix' }
+        })
+      });
+      const fallbackRoom = (await fallbackRoomRes.json()) as any;
+      assert.equal(fallbackRoom.room.selectedServer, 'vidzen');
+      assert.equal(fallbackRoom.room.settings.maxParticipants, 500);
+    } finally {
+      if (prevFlag === undefined) delete process.env.CINESRC_WATCH_PARTY_SYNC;
+      else process.env.CINESRC_WATCH_PARTY_SYNC = prevFlag;
+      if (prevMax === undefined) delete process.env.MAX_PARTICIPANTS;
+      else process.env.MAX_PARTICIPANTS = prevMax;
+      getEnvironment(true);
+    }
+  });
 });
+
+
