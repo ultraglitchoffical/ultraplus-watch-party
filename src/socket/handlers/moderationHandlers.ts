@@ -1,5 +1,6 @@
 import { Server, Socket } from 'socket.io';
 import { RoomService } from '../../services/roomService.js';
+import { WatchPartyRoomTheme, WatchPartySoundboardPermission } from '../../types/room.js';
 import { SocketSessionData } from './roomHandlers.js';
 
 export function registerModerationHandlers(io: Server, socket: Socket, roomService: RoomService): void {
@@ -21,6 +22,10 @@ export function registerModerationHandlers(io: Server, socket: Socket, roomServi
         lockWhenStarted?: boolean;
         autoFullscreenOnJoin?: boolean;
         locked?: boolean;
+        soundboardsEnabled?: boolean;
+        soundboardPermission?: WatchPartySoundboardPermission;
+        soundboardCooldownSeconds?: number;
+        roomTheme?: WatchPartyRoomTheme;
       },
       ack
     ) => {
