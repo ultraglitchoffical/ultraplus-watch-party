@@ -29,3 +29,21 @@ jobs:
         run: npm run lint
       - name: Tests
         run: npm test
+      - name: Production health smoke test
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          WATCH_PARTY_URL: https://ultraplus-watch-party-production.up.railway.app
+        shell: bash
+        run: |
+          for attempt in $(seq 1 24); do
+            if curl --fail --silent --show-error "$WATCH_PARTY_URL/health" -o /tmp/watch-party-health.json; then
+              if node -e 'const h=require("/tmp/watch-party-health.json"); const ok=h.status==="ok" && h.supabasePersistence?.enabled===true && h.supabasePersistence?.mode==="supabase_postgres" && h.supabasePersistence?.jwksConfigured===true && h.defaultProvider==="cinesrc" && Number(h.maxParticipants)>=1000 && h.cleanupWorker?.running===true && Number(h.cleanupWorker?.inactivityThresholdMs)===86400000; if(!ok){console.error("Health response did not meet production requirements:", h); process.exit(1)}'; then
+                echo "Production health and cleanup worker verified."
+                exit 0
+              fi
+            fi
+            echo "Production deployment not ready yet (attempt $attempt/24); retrying..."
+            sleep 5
+          done
+          echo "::error::Production Watch Party health check did not pass within 120 seconds."
+          exit 1
