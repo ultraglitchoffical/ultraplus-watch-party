@@ -32,11 +32,21 @@ export interface ServerEnvironment {
   maxRoomCapacity: number;
   cinesrcWatchPartySync: boolean;
   roomTtlMs: number;
+  inactivityExpirationMs: number;
   emptyRoomGraceMs: number;
   hostReconnectGraceMs: number;
   participantReconnectGraceMs: number;
   cleanupIntervalMs: number;
+  cleanupMaxRetries: number;
+  cleanupJobSecret: string;
+  adminEmails: string[];
 }
+
+const DEFAULT_ADMIN_EMAILS = [
+  'victoradesina418@gmail.com',
+  'ultraglitchsupport@gmail.com',
+  'ultragltichsupport@gmail.com'
+];
 
 function parseList(raw?: string): string[] {
   if (!raw) return [];
@@ -115,6 +125,11 @@ export function getEnvironment(forceRefresh = false): ServerEnvironment {
       ? stunUrls
       : ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
 
+  const configuredAdmins = parseList(process.env.ADMIN_EMAILS || process.env.LAB_ADMIN_EMAILS).map((email) =>
+    email.toLowerCase()
+  );
+  const adminEmails = Array.from(new Set([...DEFAULT_ADMIN_EMAILS, ...configuredAdmins]));
+
   cachedEnv = {
     port: parseIntEnv(process.env.PORT, 4000, 1, 65535),
     nodeEnv,
@@ -142,11 +157,20 @@ export function getEnvironment(forceRefresh = false): ServerEnvironment {
       1000
     ),
     cinesrcWatchPartySync: parseBoolEnv(process.env.CINESRC_WATCH_PARTY_SYNC, true),
-    roomTtlMs: parseIntEnv(process.env.ROOM_TTL_MS, 6 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000),
-    emptyRoomGraceMs: parseIntEnv(process.env.EMPTY_ROOM_GRACE_MS, 5 * 60 * 1000, 5_000, 3600_000),
+    roomTtlMs: parseIntEnv(process.env.ROOM_TTL_MS, 72 * 60 * 60 * 1000, 60_000, 30 * 24 * 60 * 60 * 1000),
+    inactivityExpirationMs: parseIntEnv(
+      process.env.INACTIVITY_EXPIRATION_MS,
+      24 * 60 * 60 * 1000,
+      50,
+      30 * 24 * 60 * 60 * 1000
+    ),
+    emptyRoomGraceMs: parseIntEnv(process.env.EMPTY_ROOM_GRACE_MS, 5 * 60 * 1000, 5_000, 24 * 60 * 60 * 1000),
     hostReconnectGraceMs: parseIntEnv(process.env.HOST_RECONNECT_GRACE_MS, 30_000, 2_000, 300_000),
     participantReconnectGraceMs: parseIntEnv(process.env.PARTICIPANT_RECONNECT_GRACE_MS, 45_000, 2_000, 300_000),
-    cleanupIntervalMs: parseIntEnv(process.env.CLEANUP_INTERVAL_MS, 60_000, 5_000, 600_000)
+    cleanupIntervalMs: parseIntEnv(process.env.CLEANUP_INTERVAL_MS, 60_000, 5_000, 600_000),
+    cleanupMaxRetries: parseIntEnv(process.env.CLEANUP_MAX_RETRIES, 3, 1, 10),
+    cleanupJobSecret: (process.env.WATCH_PARTY_CLEANUP_JOB_SECRET || '').trim(),
+    adminEmails
   };
 
   return cachedEnv;
