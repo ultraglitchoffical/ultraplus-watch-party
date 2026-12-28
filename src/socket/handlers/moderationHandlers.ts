@@ -19,6 +19,7 @@ export function registerModerationHandlers(io: Server, socket: Socket, roomServi
         followersCanControlPlayback?: boolean;
         chatAvailable?: boolean;
         lockWhenStarted?: boolean;
+        autoFullscreenOnJoin?: boolean;
         locked?: boolean;
       },
       ack
