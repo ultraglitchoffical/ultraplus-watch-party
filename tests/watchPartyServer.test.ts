@@ -812,6 +812,125 @@ test('ULTRA+ Watch Party Backend Full Integration Suite', async (t) => {
       getEnvironment(true);
     }
   });
+
+  await t.test('9. Watch Party 2.0: custom emoji chat tokens, reply refs, room theme & soundboard permissions/cooldown', async () => {
+    const createRes = await fetch(`${baseUrl}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        partyName: 'WP 2.0 Lounge',
+        privacy: 'private',
+        host: { name: 'Lounge Host', isGuest: true },
+        content: { tmdbId: 27205, type: 'movie', title: 'Inception' }
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as any;
+    const roomId = created.room.id;
+    const roomCode = created.room.roomCode;
+
+    const guestRes = await fetch(`${baseUrl}/api/rooms/${roomCode}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Lounge Guest', isGuest: true })
+    });
+    assert.equal(guestRes.status, 200);
+    const guest = (await guestRes.json()) as any;
+
+    const hostSock = await connectRoomSocket(baseUrl, roomId, created.sessionToken);
+    const guestSock = await connectRoomSocket(baseUrl, roomId, guest.sessionToken);
+    openSockets.push(hostSock, guestSock);
+
+    // 1. Chat 2.0 with replyTo + HTTPS customEmojis works, unsafe URL stripped
+    const chatPromise = waitForEvent(guestSock, 'room:chat_message');
+    const chatAck = await emitAck(hostSock, 'chat:send', {
+      roomId,
+      message: 'Check this :hype:',
+      replyTo: { messageId: 'msg_0', senderName: 'Lounge Guest', preview: 'Ready?' },
+      customEmojis: [
+        {
+          id: 'emoji_1',
+          shortcode: 'hype',
+          imageUrl: 'https://cdn.example.com/hype.webp',
+          isAnimated: true
+        },
+        {
+          id: 'emoji_bad',
+          shortcode: 'xss',
+          imageUrl: 'javascript:alert(1)'
+        }
+      ]
+    });
+    assert.equal(chatAck.ok, true);
+    const chatEvt = await chatPromise;
+    assert.equal(chatEvt.replyTo.senderName, 'Lounge Guest');
+    assert.equal(chatEvt.customEmojis.length, 1);
+    assert.equal(chatEvt.customEmojis[0].shortcode, 'hype');
+
+    // 2. Host updates roomTheme & switches soundboardPermission to hosts_only
+    const settingsPromise = waitForEvent(guestSock, 'room:settings_updated');
+    const settingsAck = await emitAck(hostSock, 'room:update_settings', {
+      roomId,
+      roomTheme: 'aurora',
+      soundboardsEnabled: true,
+      soundboardPermission: 'hosts_only',
+      soundboardCooldownSeconds: 5
+    });
+    assert.equal(settingsAck.ok, true);
+    const settingsEvt = await settingsPromise;
+    assert.equal(settingsEvt.roomTheme, 'aurora');
+    assert.equal(settingsEvt.soundboardPermission, 'hosts_only');
+
+    // 3. Guest soundboard play is rejected under hosts_only
+    const blockedSoundAck = await emitAck(guestSock, 'soundboard:play', {
+      roomId,
+      soundId: 'snd_1',
+      soundName: 'Airhorn',
+      audioUrl: 'https://cdn.example.com/horn.mp3'
+    });
+    assert.equal(blockedSoundAck.ok, false);
+
+    // 4. Host soundboard play succeeds even under hosts_only
+    const soundBroadcastPromise = waitForEvent(guestSock, 'room:soundboard_play');
+    const hostSoundAck = await emitAck(hostSock, 'soundboard:play', {
+      roomId,
+      soundId: 'snd_1',
+      soundName: 'Airhorn',
+      audioUrl: 'https://cdn.example.com/horn.mp3',
+      durationMs: 1200
+    });
+    assert.equal(hostSoundAck.ok, true);
+    const soundEvt = await soundBroadcastPromise;
+    assert.equal(soundEvt.soundName, 'Airhorn');
+
+    // 5. Allow everyone, verify guest plays once cleanly, then hits per-user cooldown
+    const allowAllAck = await emitAck(hostSock, 'room:update_settings', {
+      roomId,
+      soundboardPermission: 'everyone',
+      soundboardCooldownSeconds: 5
+    });
+    assert.equal(allowAllAck.ok, true);
+
+    const guestSoundBroadcastPromise = waitForEvent(hostSock, 'room:soundboard_play');
+    const guestPlayAck = await emitAck(guestSock, 'soundboard:play', {
+      roomId,
+      soundId: 'snd_2',
+      soundName: 'Applause',
+      audioUrl: 'https://cdn.example.com/applause.mp3',
+      durationMs: 1500
+    });
+    assert.equal(guestPlayAck.ok, true);
+    const guestSoundEvt = await guestSoundBroadcastPromise;
+    assert.equal(guestSoundEvt.soundName, 'Applause');
+
+    const cooldownAck = await emitAck(guestSock, 'soundboard:play', {
+      roomId,
+      soundId: 'snd_2',
+      soundName: 'Applause',
+      audioUrl: 'https://cdn.example.com/applause.mp3'
+    });
+    assert.equal(cooldownAck.ok, false);
+  });
 });
 
 
