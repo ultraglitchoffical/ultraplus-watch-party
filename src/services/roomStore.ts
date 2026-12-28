@@ -51,7 +51,11 @@ export class InMemoryRoomStore implements IRoomStore {
 
   async listPublic(): Promise<WatchPartyRoomInternal[]> {
     return Array.from(this.roomsById.values()).filter(
-      (r) => r.privacy === 'public' && r.status !== 'ENDED' && r.status !== 'CANCELLED'
+      (r) =>
+        r.privacy === 'public' &&
+        r.status !== 'ENDED' &&
+        r.status !== 'CANCELLED' &&
+        r.status !== 'EXPIRED'
     );
   }
 
@@ -109,7 +113,12 @@ export class RedisRoomStore implements IRoomStore {
       multi.set(`${REDIS_ROOM_PREFIX}${room.id}`, JSON.stringify(room), 'EX', ttlSeconds);
       multi.set(`${REDIS_CODE_PREFIX}${room.roomCode.toUpperCase()}`, room.id, 'EX', ttlSeconds);
       multi.sadd(REDIS_ALL_SET, room.id);
-      if (room.privacy === 'public' && room.status !== 'ENDED' && room.status !== 'CANCELLED') {
+      if (
+        room.privacy === 'public' &&
+        room.status !== 'ENDED' &&
+        room.status !== 'CANCELLED' &&
+        room.status !== 'EXPIRED'
+      ) {
         multi.sadd(REDIS_PUBLIC_SET, room.id);
       } else {
         multi.srem(REDIS_PUBLIC_SET, room.id);
@@ -168,7 +177,12 @@ export class RedisRoomStore implements IRoomStore {
         if (!err && typeof value === 'string') {
           try {
             const room = JSON.parse(value) as WatchPartyRoomInternal;
-            if (room.privacy === 'public' && room.status !== 'ENDED' && room.status !== 'CANCELLED') {
+            if (
+              room.privacy === 'public' &&
+              room.status !== 'ENDED' &&
+              room.status !== 'CANCELLED' &&
+              room.status !== 'EXPIRED'
+            ) {
               rooms.push(room);
             }
           } catch {}
