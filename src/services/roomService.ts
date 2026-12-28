@@ -1,5 +1,9 @@
 import { getEnvironment } from '../config/environment.js';
-import { isSupportedWatchPartyProvider } from '../config/providerRegistry.js';
+import {
+  getDefaultWatchPartyProvider,
+  isSupportedWatchPartyProvider
+} from '../config/providerRegistry.js';
+import { clampPlaybackDuration } from './playback/cinesrcProtocol.js';
 import {
   AuthenticatedMemberContext,
   CreateRoomInput,
@@ -55,12 +59,33 @@ export class RoomService {
   private hostGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private participantGraceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private lastPlaybackPersistAt: Map<string, number> = new Map();
+  private recentCommandIds: Map<string, string[]> = new Map();
+  private roomLocks: Map<string, Promise<unknown>> = new Map();
   private listeners: RoomServiceEventListener = {};
 
   constructor(
     private readonly store: IRoomStore,
     private readonly repository: SupabaseWatchPartyRepository = supabaseWatchPartyRepository
   ) {}
+
+  private async withRoomLock<T>(roomKey: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.roomLocks.get(roomKey) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = prev.catch(() => undefined).then(() => current);
+    this.roomLocks.set(roomKey, nextChain);
+    await prev.catch(() => undefined);
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.roomLocks.get(roomKey) === nextChain) {
+        this.roomLocks.delete(roomKey);
+      }
+    }
+  }
 
   setEventListeners(listeners: RoomServiceEventListener): void {
     this.listeners = listeners;
@@ -101,6 +126,7 @@ export class RoomService {
       privacy: room.privacy,
       status: room.status,
       hasPassword: Boolean(room.passwordHash),
+      participantCount: room.participants.length,
       effectiveMaxAgeBand: room.effectiveMaxAgeBand,
       scheduledTime: room.scheduledTime || null,
       startedAt: room.startedAt || null,
@@ -176,8 +202,18 @@ export class RoomService {
     return Array.from(byId.values())
       .filter((r) => r.privacy === 'public' && r.status !== 'ENDED' && r.status !== 'CANCELLED')
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
-      .slice(0, 40)
+      .slice(0, 100)
       .map((r) => this.toPublicSummary(r));
+  }
+
+  getPublicDirectorySummary(rooms: WatchPartyPublicSummary[]): {
+    totalRoomsOnline: number;
+    totalPeopleWatching: number;
+  } {
+    return {
+      totalRoomsOnline: rooms.length,
+      totalPeopleWatching: rooms.reduce((sum, room) => sum + Math.max(0, Number(room.participantCount || 0)), 0)
+    };
   }
 
   async getPreviewByCodeOrId(codeOrId: string): Promise<{
@@ -304,14 +340,14 @@ export class RoomService {
       isGuest ? 'Guest Host' : 'ULTRA+ Host'
     );
     const hostAvatar = verifiedMember ? verifiedProfileAvatar || input.host.avatar : input.host.avatar;
-    const server: 'vidzen' | 'moviesapi' = isSupportedWatchPartyProvider(input.server)
-      ? input.server
-      : 'vidzen';
+    const normalizedInputServer = typeof input.server === 'string' ? input.server.trim().toLowerCase() : undefined;
+    const server: 'cinesrc' | 'vidzen' | 'moviesapi' = isSupportedWatchPartyProvider(normalizedInputServer)
+      ? normalizedInputServer
+      : getDefaultWatchPartyProvider();
 
-    const maxParticipants = Math.max(
-      2,
-      Math.min(env.maxRoomCapacity, input.maxParticipants || env.maxRoomCapacity)
-    );
+    const maxParticipants = input.maxParticipants
+      ? Math.max(2, Math.min(env.maxRoomCapacity, input.maxParticipants))
+      : env.maxRoomCapacity;
 
     const hostParticipant: WatchPartyParticipantRecord = {
       id: hostParticipantId,
@@ -328,6 +364,7 @@ export class RoomService {
       status: 'connected',
       isMuted: true,
       isCameraOn: false,
+      isScreenSharing: false,
       isSpeaking: false,
       micAllowedByHost: true,
       cameraAllowedByHost: true,
@@ -377,6 +414,7 @@ export class RoomService {
         videoAvailable: true,
         chatAvailable: true,
         publicDiscovery: input.privacy === 'public',
+        autoFullscreenOnJoin: Boolean(input.autoFullscreenOnJoin),
         customCode: roomCode,
         customLink: `/watch-party/${roomCode}`,
         defaultServer: server,
@@ -506,56 +544,69 @@ export class RoomService {
       };
     }
 
-    const room = await this.getRoomOrLoad(codeOrId);
-    if (!room) {
+    const initialRoom = await this.getRoomOrLoad(codeOrId);
+    if (!initialRoom) {
       return { status: 'error', error: 'Watch Party room not found or expired.' };
     }
 
-    if (room.status === 'ENDED' || room.status === 'CANCELLED') {
-      return { status: 'ended', error: 'This Watch Party has already ended.' };
-    }
+    return this.withRoomLock(initialRoom.id, async () => {
+      const room = await this.getRoomOrLoad(initialRoom.id);
+      if (!room) {
+        return { status: 'error', error: 'Watch Party room not found or expired.' };
+      }
 
-    let verifiedProfileId = input.profileId;
-    let verifiedProfileName: string | undefined;
-    let verifiedProfileAvatar: string | undefined;
-    let verifiedMaxAgeBand = input.maxAgeBand;
-    let verifiedRegion = input.ratingRegion;
+      if (room.status === 'ENDED' || room.status === 'CANCELLED') {
+        return { status: 'ended', error: 'This Watch Party has already ended.' };
+      }
 
-    if (verifiedMember) {
-      const profileCheck = await this.repository.verifyAuthenticatedProfile(
-        verifiedMember.userId,
-        input.profileId
+      let verifiedProfileId = input.profileId;
+      let verifiedProfileName: string | undefined;
+      let verifiedProfileAvatar: string | undefined;
+      let verifiedMaxAgeBand = input.maxAgeBand;
+      let verifiedRegion = input.ratingRegion;
+
+      if (verifiedMember) {
+        const profileCheck = await this.repository.verifyAuthenticatedProfile(
+          verifiedMember.userId,
+          input.profileId
+        );
+        if (!profileCheck.ok) {
+          return {
+            status: 'forbidden_profile',
+            error: profileCheck.error || 'Selected profile does not belong to your authenticated account.'
+          };
+        }
+        verifiedProfileId = profileCheck.profileId || verifiedMember.userId;
+        verifiedProfileName = profileCheck.resolvedName;
+        verifiedProfileAvatar = profileCheck.resolvedAvatar;
+        verifiedMaxAgeBand = verifiedMaxAgeBand || profileCheck.maxAgeBand;
+        verifiedRegion = verifiedRegion || profileCheck.ratingRegion;
+      }
+
+      const isGuest = !verifiedMember;
+      const candidateId = verifiedMember
+        ? verifiedMember.userId
+        : input.participantId && input.participantId.startsWith('guest_')
+        ? input.participantId
+        : generateParticipantId(true);
+
+      const existingParticipant = room.participants.find(
+        (p) => p.id === candidateId || (verifiedMember?.userId && p.supabaseUserId === verifiedMember.userId)
       );
-      if (!profileCheck.ok) {
+
+      if (existingParticipant && (existingParticipant.supabaseUserId || existingParticipant.isGuest === false) && !verifiedMember) {
         return {
-          status: 'forbidden_profile',
-          error: profileCheck.error || 'Selected profile does not belong to your authenticated account.'
+          status: 'unauthorized',
+          error: 'Cannot join with an authenticated ULTRA+ member identity while signed out.'
         };
       }
-      verifiedProfileId = profileCheck.profileId || verifiedMember.userId;
-      verifiedProfileName = profileCheck.resolvedName;
-      verifiedProfileAvatar = profileCheck.resolvedAvatar;
-      verifiedMaxAgeBand = verifiedMaxAgeBand || profileCheck.maxAgeBand;
-      verifiedRegion = verifiedRegion || profileCheck.ratingRegion;
-    }
 
-    const isGuest = !verifiedMember;
-    const candidateId = verifiedMember
-      ? verifiedMember.userId
-      : input.participantId && input.participantId.startsWith('guest_')
-      ? input.participantId
-      : generateParticipantId(true);
-
-    const existingParticipant = room.participants.find(
-      (p) => p.id === candidateId || (verifiedMember?.userId && p.supabaseUserId === verifiedMember.userId)
-    );
-
-    if (
-      room.bannedIds.includes(candidateId) ||
-      (verifiedMember?.userId && room.bannedIds.includes(verifiedMember.userId))
-    ) {
-      return { status: 'banned', error: 'You have been removed from this Watch Party by the host.' };
-    }
+      if (
+        room.bannedIds.includes(candidateId) ||
+        (verifiedMember?.userId && room.bannedIds.includes(verifiedMember.userId))
+      ) {
+        return { status: 'banned', error: 'You have been removed from this Watch Party by the host.' };
+      }
 
     let grantedRole: 'participant' | 'cohost' = 'participant';
     let inviteValidated = false;
@@ -774,6 +825,7 @@ export class RoomService {
       sessionToken: token,
       tokenExpiresAt: expiresAt
     };
+    });
   }
 
   async attachSocket(roomId: string, participantId: string, socketId: string): Promise<WatchPartyRoomSnapshot | null> {
@@ -1071,7 +1123,10 @@ export class RoomService {
     roomId: string,
     actorId: string,
     input: PlaybackCommandInput
-  ): Promise<{ ok: true; event: PlaybackSyncEventPayload; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
+  ): Promise<
+    | { ok: true; deduplicated?: boolean; event: PlaybackSyncEventPayload; snapshot: WatchPartyRoomSnapshot }
+    | { ok: false; error: string }
+  > {
     const room = await this.getRoomOrLoad(roomId);
     if (!room) return { ok: false, error: 'Room not found.' };
     if (room.status === 'ENDED') return { ok: false, error: 'Watch Party has ended.' };
@@ -1086,9 +1141,39 @@ export class RoomService {
       return { ok: false, error: 'Only the host can control synchronized playback for this room.' };
     }
 
+    const incomingCommandId = sanitizeText(input.commandId, 64);
+    if (incomingCommandId) {
+      const seen = this.recentCommandIds.get(room.id) || [];
+      if (seen.includes(incomingCommandId) || room.playbackState.commandId === incomingCommandId) {
+        return {
+          ok: true,
+          deduplicated: true,
+          event: {
+            roomId: room.id,
+            action: input.action,
+            time: room.playbackState.currentTime,
+            duration: room.playbackState.duration,
+            playbackRate: room.playbackState.playbackRate,
+            seasonNumber: room.playbackState.seasonNumber,
+            episodeNumber: room.playbackState.episodeNumber,
+            bufferStatus: input.bufferStatus || (room.playbackState.playing ? 'playing' : 'ready'),
+            commandId: incomingCommandId,
+            revision: room.playbackState.revision,
+            senderId: actor.id,
+            senderName: actor.name,
+            sentAt: room.playbackState.serverUpdatedAt,
+            serverReceiptTime: Date.now(),
+            playbackState: { ...room.playbackState }
+          },
+          snapshot: this.toSnapshot(room)
+        };
+      }
+    }
+
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const cleanTime = clampPlaybackTime(input.time);
+    const cleanDuration = clampPlaybackDuration(input.duration);
     const cleanRate = input.playbackRate !== undefined ? clampPlaybackRate(input.playbackRate) : room.playbackState.playbackRate;
 
     if (input.action === 'play') {
@@ -1105,15 +1190,24 @@ export class RoomService {
         const nextEpisode = Number.isInteger(Number(input.episodeNumber)) && Number(input.episodeNumber) > 0
           ? Number(input.episodeNumber)
           : room.playbackState.episodeNumber || 1;
+        const episodeChanged =
+          room.playbackState.seasonNumber !== nextSeason ||
+          room.playbackState.episodeNumber !== nextEpisode;
         room.playbackState.seasonNumber = nextSeason;
         room.playbackState.episodeNumber = nextEpisode;
         room.playbackState.currentTime = cleanTime;
+        if (episodeChanged && cleanDuration === undefined) {
+          room.playbackState.duration = 0;
+        }
       }
     }
 
     if (input.action !== 'buffer') {
       room.playbackState.currentTime = cleanTime;
       room.playbackState.playbackRate = cleanRate;
+      if (cleanDuration !== undefined) {
+        room.playbackState.duration = cleanDuration;
+      }
       if (input.seasonNumber !== undefined && room.content.type === 'tv') {
         room.playbackState.seasonNumber = Math.max(0, Math.floor(Number(input.seasonNumber)));
       }
@@ -1122,15 +1216,20 @@ export class RoomService {
       }
     }
 
+    const commandId = incomingCommandId || generateEntityId('cmd');
     room.playbackState.revision += 1;
     room.playbackState.updatedAt = now;
     room.playbackState.serverUpdatedAt = now;
     room.playbackState.updatedBy = actor.name;
     room.playbackState.updatedById = actor.id;
-    room.playbackState.commandId = sanitizeText(input.commandId, 64) || generateEntityId('cmd');
+    room.playbackState.commandId = commandId;
     actor.currentPlaybackTime = cleanTime;
     room.updatedAt = nowIso;
     room.lastActivityAt = now;
+
+    // Track bounded command history per room to prevent duplicate echo rebroadcasts
+    const updatedSeen = [...(this.recentCommandIds.get(room.id) || []), commandId].slice(-100);
+    this.recentCommandIds.set(room.id, updatedSeen);
 
     await this.store.save(room);
 
@@ -1145,6 +1244,7 @@ export class RoomService {
       roomId: room.id,
       action: input.action,
       time: room.playbackState.currentTime,
+      duration: room.playbackState.duration,
       playbackRate: room.playbackState.playbackRate,
       seasonNumber: room.playbackState.seasonNumber,
       episodeNumber: room.playbackState.episodeNumber,
@@ -1260,7 +1360,7 @@ export class RoomService {
   async updateMediaState(
     roomId: string,
     participantId: string,
-    state: { isMuted: boolean; isCameraOn: boolean; isSpeaking?: boolean }
+    state: { isMuted: boolean; isCameraOn: boolean; isScreenSharing?: boolean; isSpeaking?: boolean }
   ): Promise<{
     ok: true;
     payload: {
@@ -1268,6 +1368,7 @@ export class RoomService {
       participantId: string;
       isMuted: boolean;
       isCameraOn: boolean;
+      isScreenSharing: boolean;
       isSpeaking: boolean;
       micAllowedByHost: boolean;
       cameraAllowedByHost: boolean;
@@ -1283,6 +1384,7 @@ export class RoomService {
 
     participant.isMuted = effectiveMicAllowed ? Boolean(state.isMuted) : true;
     participant.isCameraOn = effectiveCamAllowed ? Boolean(state.isCameraOn) : false;
+    participant.isScreenSharing = effectiveCamAllowed ? Boolean(state.isScreenSharing) : false;
     participant.isSpeaking = participant.isMuted ? false : Boolean(state.isSpeaking);
     participant.lastSeenAt = Date.now();
 
@@ -1296,6 +1398,7 @@ export class RoomService {
         participantId: participant.id,
         isMuted: participant.isMuted,
         isCameraOn: participant.isCameraOn,
+        isScreenSharing: Boolean(participant.isScreenSharing),
         isSpeaking: participant.isSpeaking,
         micAllowedByHost: effectiveMicAllowed,
         cameraAllowedByHost: effectiveCamAllowed
@@ -1316,6 +1419,7 @@ export class RoomService {
       followersCanControlPlayback?: boolean;
       chatAvailable?: boolean;
       lockWhenStarted?: boolean;
+      autoFullscreenOnJoin?: boolean;
       locked?: boolean;
     }
   ): Promise<{ ok: true; snapshot: WatchPartyRoomSnapshot } | { ok: false; error: string }> {
@@ -1374,6 +1478,9 @@ export class RoomService {
     if (typeof updates.lockWhenStarted === 'boolean') {
       room.settings.lockWhenStarted = updates.lockWhenStarted;
       room.settings.allowLateJoin = !updates.lockWhenStarted;
+    }
+    if (typeof updates.autoFullscreenOnJoin === 'boolean') {
+      room.settings.autoFullscreenOnJoin = updates.autoFullscreenOnJoin;
     }
     if (typeof updates.locked === 'boolean' && room.status !== 'ENDED') {
       room.status = updates.locked ? 'LOCKED' : room.playbackState.playing ? 'LIVE' : 'OPEN';
