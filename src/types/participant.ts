@@ -7,6 +7,9 @@ export interface AuthenticatedMemberContext {
   email?: string;
   name?: string;
   role?: string;
+  emailVerified?: boolean;
+  appMetadataRole?: string;
+  appMetadataAdmin?: boolean;
 }
 
 export interface RoomSessionTokenPayload {

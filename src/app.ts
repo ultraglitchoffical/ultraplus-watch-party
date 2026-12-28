@@ -5,7 +5,11 @@ import helmet from 'helmet';
 import { Redis } from 'ioredis';
 import { buildIceServers, getEnvironment, isOriginAllowed } from './config/environment.js';
 import { getDefaultWatchPartyProvider, listProviderCapabilities } from './config/providerRegistry.js';
-import { attachOptionalAuth } from './middleware/authentication.js';
+import {
+  attachOptionalAuth,
+  requireAdminOrCleanupSecret,
+  requireWatchPartyAdmin
+} from './middleware/authentication.js';
 import { createIpRateLimitMiddleware } from './middleware/rateLimit.js';
 import { CleanupService } from './services/cleanupService.js';
 import { RoomService } from './services/roomService.js';
@@ -74,9 +78,7 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
   const httpServer = http.createServer(app);
   const socketHandle = await createSocketServer(httpServer, roomService);
 
-  const cleanupService = new CleanupService(roomStore, (roomId, reason) => {
-    socketHandle.io.to(`room:${roomId}`).emit('room:ended', { roomId, reason });
-  });
+  const cleanupService = new CleanupService(roomStore, undefined, { roomService });
   cleanupService.start();
 
   app.use(
@@ -95,8 +97,8 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
         }
       },
       credentials: true,
-      methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Watch-Party-Session']
+      methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Watch-Party-Session', 'X-Cleanup-Secret']
     })
   );
 
@@ -419,6 +421,172 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
     }
     res.status(200).json({ ok: true, reports: result.reports });
   });
+
+  // =========================================================================
+  // ADMIN WATCH PARTY CLEANUP & MANAGEMENT API (Strictly Server-Verified)
+  // =========================================================================
+
+  app.get(
+    '/api/admin/watch-parties',
+    createIpRateLimitMiddleware({ bucketPrefix: 'admin_wp_list', maxRequests: 60, windowMs: 60_000 }),
+    requireWatchPartyAdmin,
+    async (req, res) => {
+      const allRooms = await roomService.listAdminRooms();
+      const filter = typeof req.query.filter === 'string' ? req.query.filter.trim().toLowerCase() : 'all';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+      const activeCount = allRooms.filter(
+        (r) => r.status !== 'EXPIRED' && r.status !== 'ENDED' && r.status !== 'CANCELLED' && r.participantCount > 0
+      ).length;
+      const abandonedCount = allRooms.filter((r) => r.isAbandoned).length;
+      const eligibleForCleanupCount = allRooms.filter((r) => r.isEligibleForCleanup).length;
+      const expiredCount = allRooms.filter(
+        (r) => r.status === 'EXPIRED' || r.status === 'ENDED' || r.status === 'CANCELLED'
+      ).length;
+
+      let filtered = allRooms;
+      if (filter === 'active') {
+        filtered = filtered.filter(
+          (r) => r.status !== 'EXPIRED' && r.status !== 'ENDED' && r.status !== 'CANCELLED' && r.participantCount > 0
+        );
+      } else if (filter === 'abandoned') {
+        filtered = filtered.filter((r) => r.isAbandoned);
+      } else if (filter === 'eligible') {
+        filtered = filtered.filter((r) => r.isEligibleForCleanup);
+      } else if (filter === 'expired') {
+        filtered = filtered.filter(
+          (r) => r.status === 'EXPIRED' || r.status === 'ENDED' || r.status === 'CANCELLED'
+        );
+      }
+
+      if (search) {
+        filtered = filtered.filter(
+          (r) =>
+            r.partyName.toLowerCase().includes(search) ||
+            r.roomCode.toLowerCase().includes(search) ||
+            r.hostName.toLowerCase().includes(search) ||
+            r.content.title.toLowerCase().includes(search) ||
+            r.id.toLowerCase().includes(search)
+        );
+      }
+
+      res.status(200).json({
+        ok: true,
+        rooms: filtered,
+        stats: {
+          total: allRooms.length,
+          activeCount,
+          abandonedCount,
+          eligibleForCleanupCount,
+          expiredCount
+        },
+        worker: cleanupService.getWorkerStats()
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/watch-parties/:codeOrId',
+    createIpRateLimitMiddleware({ bucketPrefix: 'admin_wp_delete', maxRequests: 40, windowMs: 60_000 }),
+    requireWatchPartyAdmin,
+    async (req, res) => {
+      const codeOrId = normalizeRoomCodeOrId(req.params.codeOrId);
+      if (!codeOrId) {
+        res.status(400).json({ ok: false, error: 'Room code or ID is required.' });
+        return;
+      }
+
+      const target = await roomService.getRoomOrLoad(codeOrId);
+      if (!target) {
+        res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'Watch Party room not found.' });
+        return;
+      }
+
+      const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
+      const reason = rawReason || `Manually removed by administrator (${req.authMember?.email || 'Admin'})`;
+
+      const removeRes = await roomService.expireOrRemoveRoom({
+        roomId: target.id,
+        status: 'ENDED',
+        reason,
+        force: true
+      });
+
+      await cleanupService.recordManualDeletionLog({
+        roomId: target.id,
+        roomCode: target.roomCode,
+        partyName: target.partyName,
+        participantsAtCheck: removeRes.participantsAtCheck,
+        triggeredByUserId: req.authMember?.userId,
+        triggeredByEmail: req.authMember?.email,
+        reason,
+        success: removeRes.ok,
+        error: removeRes.error
+      });
+
+      if (!removeRes.ok) {
+        res.status(500).json({ ok: false, error: removeRes.error || 'Failed to delete Watch Party room.' });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        deletedRoomId: target.id,
+        roomCode: target.roomCode,
+        partyName: target.partyName,
+        participantsDisconnected: removeRes.participantsAtCheck,
+        reason
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/watch-parties/cleanup',
+    createIpRateLimitMiddleware({ bucketPrefix: 'admin_wp_cleanup', maxRequests: 20, windowMs: 60_000 }),
+    requireWatchPartyAdmin,
+    async (req, res) => {
+      const includeAllAbandoned = Boolean(req.body?.includeAllAbandoned);
+      const result = await cleanupService.runDetailedSweep({
+        triggerSource: 'manual',
+        triggeredByUserId: req.authMember?.userId || null,
+        triggeredByEmail: req.authMember?.email || null,
+        includeAllAbandoned
+      });
+      res.status(200).json({ ok: result.ok, result });
+    }
+  );
+
+  app.post(
+    '/api/admin/watch-parties/cleanup/cron',
+    createIpRateLimitMiddleware({ bucketPrefix: 'cron_wp_cleanup', maxRequests: 20, windowMs: 60_000 }),
+    requireAdminOrCleanupSecret,
+    async (req, res) => {
+      const includeAllAbandoned = Boolean(req.body?.includeAllAbandoned);
+      const result = await cleanupService.runDetailedSweep({
+        triggerSource: req.cleanupTriggerSource || 'cron',
+        triggeredByUserId: req.authMember?.userId || null,
+        triggeredByEmail: req.authMember?.email || null,
+        includeAllAbandoned
+      });
+      res.status(200).json({ ok: result.ok, result });
+    }
+  );
+
+  app.get(
+    '/api/admin/watch-parties/cleanup-logs',
+    createIpRateLimitMiddleware({ bucketPrefix: 'admin_wp_logs', maxRequests: 60, windowMs: 60_000 }),
+    requireWatchPartyAdmin,
+    async (req, res) => {
+      const rawLimit = Number(req.query.limit);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(250, Math.floor(rawLimit))) : 100;
+      const logs = await cleanupService.getCleanupLogs(limit);
+      res.status(200).json({
+        ok: true,
+        logs,
+        worker: cleanupService.getWorkerStats()
+      });
+    }
+  );
 
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err?.message?.includes('CORS policy')) {

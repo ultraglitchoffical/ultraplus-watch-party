@@ -5,14 +5,14 @@
   "type": "module",
   "main": "dist/server.js",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/watchPartyServer.test.ts tests/supabaseIntegration.test.ts"
+    "test": "tsx --test tests/watchPartyServer.test.ts tests/supabaseIntegration.test.ts tests/adminCleanup.test.ts"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
