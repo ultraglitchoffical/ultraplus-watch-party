@@ -132,6 +132,10 @@ export async function createWatchPartyServer(): Promise<WatchPartyServerInstance
       publicRoomCount: publicRooms.length,
       defaultProvider: getDefaultWatchPartyProvider(),
       maxParticipants: env.maxRoomCapacity,
+      cleanupWorker: {
+        running: cleanupService.getWorkerStats().running,
+        inactivityThresholdMs: cleanupService.getWorkerStats().inactivityThresholdMs
+      },
       timestamp: new Date().toISOString()
     });
   });
