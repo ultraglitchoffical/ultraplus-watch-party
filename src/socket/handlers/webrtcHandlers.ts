@@ -89,6 +89,7 @@ export function registerWebRTCHandlers(io: Server, socket: Socket, roomService: 
     const result = await roomService.updateMediaState(roomId, session.participantId, {
       isMuted: Boolean(payload.isMuted),
       isCameraOn: Boolean(payload.isCameraOn),
+      isScreenSharing: Boolean(payload.isScreenSharing),
       isSpeaking: Boolean(payload.isSpeaking)
     });
 
