@@ -1,5 +1,6 @@
 import {
   WatchPartyChatMessage,
+  WatchPartyCleanupLogEntry,
   WatchPartyContentSummary,
   WatchPartyInvitationSummary,
   WatchPartyParticipantRecord,
@@ -286,7 +287,7 @@ export class SupabaseWatchPartyRepository {
     }
 
     // Sequential fallback WITH rollback compensation to guarantee zero orphaned rooms
-    const { error: partyErr } = await client.from('watch_parties').insert({
+    const baseInsert = {
       id: room.id,
       room_code: room.roomCode,
       title: room.content.title || room.partyName,
@@ -314,7 +315,23 @@ export class SupabaseWatchPartyRepository {
       expires_at: new Date(room.expiresAt).toISOString(),
       created_at: room.createdAt,
       updated_at: room.updatedAt
+    };
+
+    let { error: partyErr } = await client.from('watch_parties').insert({
+      ...baseInsert,
+      last_activity_at: new Date(room.lastActivityAt).toISOString(),
+      last_active_at: new Date(room.lastActiveAt || room.lastActivityAt).toISOString()
     });
+
+    if (
+      partyErr &&
+      (String(partyErr.code || '') === '42703' ||
+        String(partyErr.code || '') === 'PGRST204' ||
+        /last_activity_at|last_active_at/i.test(String(partyErr.message || '')))
+    ) {
+      const retryInsert = await client.from('watch_parties').insert(baseInsert);
+      partyErr = retryInsert.error;
+    }
 
     if (partyErr) {
       return { ok: false, code: partyErr.code, error: partyErr.message || 'Failed to insert Watch Party.' };
@@ -383,36 +400,55 @@ export class SupabaseWatchPartyRepository {
     if (!client) return { ok: true };
 
     const hostUserUuid = isValidUuid(room.hostSupabaseUserId) ? room.hostSupabaseUserId : null;
-    const { error } = await client
+    const baseUpdate = {
+      title: room.content.title || room.partyName,
+      party_name: room.partyName,
+      description: room.description || '',
+      host_id: hostUserUuid,
+      host_participant_id: room.hostId,
+      host_profile_id: room.hostProfileId,
+      host_name: room.hostName,
+      host_avatar: room.hostAvatar || null,
+      host_is_guest: Boolean(room.hostIsGuest),
+      media_id: String(room.content.tmdbId || room.content.id),
+      media_type: room.content.type,
+      is_private: room.privacy === 'private',
+      status: room.status,
+      max_participants: room.settings.maxParticipants,
+      selected_server: room.selectedServer,
+      effective_max_age_band: room.effectiveMaxAgeBand || null,
+      content_snapshot: room.content,
+      settings: room.settings,
+      playback_state: room.playbackState,
+      queue: room.settings.queue || [],
+      activity_log: room.activityLog.slice(-50),
+      started_at: room.startedAt || null,
+      locked_at: room.lockedAt || null,
+      ended_at: room.endedAt || null,
+      expires_at: new Date(room.expiresAt).toISOString(),
+      updated_at: room.updatedAt
+    };
+
+    let { error } = await client
       .from('watch_parties')
       .update({
-        title: room.content.title || room.partyName,
-        party_name: room.partyName,
-        description: room.description || '',
-        host_id: hostUserUuid,
-        host_participant_id: room.hostId,
-        host_profile_id: room.hostProfileId,
-        host_name: room.hostName,
-        host_avatar: room.hostAvatar || null,
-        host_is_guest: Boolean(room.hostIsGuest),
-        media_id: String(room.content.tmdbId || room.content.id),
-        media_type: room.content.type,
-        is_private: room.privacy === 'private',
-        status: room.status,
-        max_participants: room.settings.maxParticipants,
-        selected_server: room.selectedServer,
-        effective_max_age_band: room.effectiveMaxAgeBand || null,
-        content_snapshot: room.content,
-        settings: room.settings,
-        playback_state: room.playbackState,
-        queue: room.settings.queue || [],
-        activity_log: room.activityLog.slice(-50),
-        started_at: room.startedAt || null,
-        locked_at: room.lockedAt || null,
-        ended_at: room.endedAt || null,
-        updated_at: room.updatedAt
+        ...baseUpdate,
+        last_activity_at: new Date(room.lastActivityAt).toISOString(),
+        last_active_at: new Date(room.lastActiveAt || room.lastActivityAt).toISOString(),
+        expired_at: room.expiredAt || null,
+        expiration_reason: room.expirationReason || null
       })
       .eq('id', room.id);
+
+    if (
+      error &&
+      (String(error.code || '') === '42703' ||
+        String(error.code || '') === 'PGRST204' ||
+        /last_activity_at|last_active_at|expired_at|expiration_reason/i.test(String(error.message || '')))
+    ) {
+      const retry = await client.from('watch_parties').update(baseUpdate).eq('id', room.id);
+      error = retry.error;
+    }
 
     if (error) {
       return { ok: false, code: error.code, error: error.message };
@@ -971,7 +1007,12 @@ export class SupabaseWatchPartyRepository {
     }
 
     if (!partyRow) return null;
-    if (partyRow.expires_at && Date.parse(partyRow.expires_at) <= Date.now()) {
+    if (
+      partyRow.expires_at &&
+      Date.parse(partyRow.expires_at) <= Date.now() &&
+      partyRow.status !== 'EXPIRED' &&
+      partyRow.status !== 'ENDED'
+    ) {
       return null;
     }
     return this.hydrateRoomFromRow(partyRow);
@@ -985,7 +1026,7 @@ export class SupabaseWatchPartyRepository {
       .from('watch_parties')
       .select('*')
       .eq('is_private', false)
-      .not('status', 'in', '("ENDED","CANCELLED")')
+      .not('status', 'in', '("ENDED","CANCELLED","EXPIRED")')
       .order('updated_at', { ascending: false })
       .limit(40);
 
@@ -998,6 +1039,194 @@ export class SupabaseWatchPartyRepository {
       if (room) hydrated.push(room);
     }
     return hydrated;
+  }
+
+  async listRoomsForAdminCleanup(limit = 300): Promise<WatchPartyRoomInternal[]> {
+    const client = getSupabaseAdminClient();
+    if (!client) return [];
+
+    const { data, error } = await client
+      .from('watch_parties')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(Math.max(10, Math.min(500, limit)));
+
+    if (error || !Array.isArray(data)) return [];
+    const hydrated: WatchPartyRoomInternal[] = [];
+    for (const row of data) {
+      const room = await this.hydrateRoomFromRow(row);
+      if (room) hydrated.push(room);
+    }
+    return hydrated;
+  }
+
+  async markRoomExpiredAndCleanTemporaryData(params: {
+    roomId: string;
+    roomCode?: string;
+    partyName?: string;
+    hostSupabaseUserId?: string;
+    status: 'EXPIRED' | 'ENDED';
+    reason: string;
+    endedAtIso: string;
+    expiredAtIso: string;
+    inactivityHours?: number;
+  }): Promise<PersistenceResult> {
+    const client = getSupabaseAdminClient();
+    if (!client) return { ok: true };
+
+    const updatePayload = {
+      status: params.status,
+      ended_at: params.endedAtIso,
+      expired_at: params.expiredAtIso,
+      expiration_reason: params.reason,
+      updated_at: params.expiredAtIso
+    };
+
+    let { error: partyErr } = await client
+      .from('watch_parties')
+      .update(updatePayload)
+      .eq('id', params.roomId);
+
+    if (
+      partyErr &&
+      (String(partyErr.code || '') === '42703' ||
+        String(partyErr.code || '') === 'PGRST204' ||
+        /expired_at|expiration_reason|EXPIRED/i.test(String(partyErr.message || '')))
+    ) {
+      const fallbackStatus = /EXPIRED/i.test(String(partyErr.message || '')) ? 'ENDED' : params.status;
+      const retry = await client
+        .from('watch_parties')
+        .update({
+          status: fallbackStatus,
+          ended_at: params.endedAtIso,
+          updated_at: params.expiredAtIso
+        })
+        .eq('id', params.roomId);
+      partyErr = retry.error;
+    }
+
+    if (partyErr) {
+      return { ok: false, code: partyErr.code, error: partyErr.message };
+    }
+
+    // Clean ephemeral Watch Party resources only (sessions, memberships, transient invites & bans).
+    // Permanent user accounts and social tables remain untouched.
+    const [sessionsRes, membersRes, invitesRes, bansRes] = await Promise.all([
+      client.from('watch_party_sessions').delete().eq('party_id', params.roomId),
+      client
+        .from('watch_party_members')
+        .update({
+          status: 'left',
+          left_at: params.expiredAtIso,
+          socket_id: null,
+          updated_at: params.expiredAtIso
+        })
+        .eq('party_id', params.roomId)
+        .is('left_at', null),
+      client.from('watch_party_invitations').delete().eq('party_id', params.roomId),
+      client.from('watch_party_bans').delete().eq('party_id', params.roomId)
+    ]);
+
+    const firstCleanupErr =
+      sessionsRes.error || membersRes.error || invitesRes.error || bansRes.error;
+    if (firstCleanupErr) {
+      return { ok: false, code: firstCleanupErr.code, error: firstCleanupErr.message };
+    }
+
+    // Best-effort owner notification if the host is an authenticated social user (never blocks cleanup)
+    if (params.hostSupabaseUserId && isValidUuid(params.hostSupabaseUserId)) {
+      try {
+        const profileRes = await client
+          .from('social_profiles')
+          .select('user_id')
+          .eq('user_id', params.hostSupabaseUserId)
+          .maybeSingle();
+
+        if (profileRes.data?.user_id) {
+          const roomLabel = params.partyName || params.roomCode || 'Watch Party';
+          const summary =
+            params.status === 'EXPIRED'
+              ? `Your Watch Party "${roomLabel}" expired after ${params.inactivityHours ?? 24}h of inactivity.`
+              : `Your Watch Party "${roomLabel}" was removed by an administrator.`;
+          await client.from('social_notifications').insert({
+            recipient_id: params.hostSupabaseUserId,
+            type: 'moderation_update',
+            target_type: 'release',
+            target_id: params.roomId,
+            summary: summary.slice(0, 280),
+            dedup_key: `wp_${params.status.toLowerCase()}:${params.roomId}`
+          });
+        }
+      } catch {
+        // Non-blocking notification failure must never abort cleanup
+      }
+    }
+
+    return { ok: true };
+  }
+
+  async insertCleanupLog(entry: WatchPartyCleanupLogEntry): Promise<void> {
+    const client = getSupabaseAdminClient();
+    if (!client) return;
+
+    try {
+      await client.from('watch_party_cleanup_logs').insert({
+        id: isValidUuid(entry.id) ? entry.id : generateUuid(),
+        run_id: entry.runId,
+        trigger_source: entry.triggerSource,
+        triggered_by_user_id:
+          entry.triggeredByUserId && isValidUuid(entry.triggeredByUserId)
+            ? entry.triggeredByUserId
+            : null,
+        triggered_by_email: entry.triggeredByEmail || null,
+        party_id: entry.partyId || null,
+        room_code: entry.roomCode || null,
+        party_name: entry.partyName || null,
+        action: entry.action,
+        status: entry.status,
+        reason: entry.reason || null,
+        participants_at_check: Math.max(0, Math.floor(entry.participantsAtCheck || 0)),
+        retry_count: Math.max(0, Math.floor(entry.retryCount || 0)),
+        details: entry.details || {},
+        created_at: entry.createdAt
+      });
+    } catch {
+      // Fall back gracefully if cleanup logs table has not been migrated yet
+    }
+  }
+
+  async listCleanupLogs(limit = 100): Promise<WatchPartyCleanupLogEntry[]> {
+    const client = getSupabaseAdminClient();
+    if (!client) return [];
+
+    try {
+      const { data, error } = await client
+        .from('watch_party_cleanup_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(Math.max(1, Math.min(250, limit)));
+
+      if (error || !Array.isArray(data)) return [];
+      return data.map((row: any) => ({
+        id: String(row.id),
+        runId: String(row.run_id || ''),
+        triggerSource: (row.trigger_source || 'scheduled') as WatchPartyCleanupLogEntry['triggerSource'],
+        triggeredByUserId: row.triggered_by_user_id || null,
+        triggeredByEmail: row.triggered_by_email || null,
+        partyId: row.party_id || null,
+        roomCode: row.room_code || null,
+        partyName: row.party_name || null,
+        action: (row.action || 'expired_inactive') as WatchPartyCleanupLogEntry['action'],
+        status: (row.status || 'success') as WatchPartyCleanupLogEntry['status'],
+        reason: row.reason || null,
+        participantsAtCheck: Number(row.participants_at_check || 0),
+        retryCount: Number(row.retry_count || 0),
+        details: row.details && typeof row.details === 'object' ? row.details : undefined,
+        createdAt: safeIso(row.created_at)
+      }));
+    } catch {
+      return [];
+    }
   }
 
   private async hydrateRoomFromRow(row: any): Promise<WatchPartyRoomInternal | null> {
@@ -1078,6 +1307,12 @@ export class SupabaseWatchPartyRepository {
 
     const createdIso = safeIso(row.created_at, now);
     const updatedIso = safeIso(row.updated_at, now);
+    const parsedLastActivity = row.last_activity_at ? Date.parse(row.last_activity_at) : NaN;
+    const parsedLastActive = row.last_active_at ? Date.parse(row.last_active_at) : NaN;
+    const lastActivityAt = Number.isFinite(parsedLastActivity)
+      ? parsedLastActivity
+      : Date.parse(updatedIso) || now;
+    const lastActiveAt = Number.isFinite(parsedLastActive) ? parsedLastActive : lastActivityAt;
     const expiresAt = row.expires_at ? Date.parse(row.expires_at) : now + env.roomTtlMs;
 
     return {
@@ -1100,6 +1335,8 @@ export class SupabaseWatchPartyRepository {
       startedAt: row.started_at || null,
       lockedAt: row.locked_at || null,
       endedAt: row.ended_at || null,
+      expiredAt: row.expired_at ? safeIso(row.expired_at) : null,
+      expirationReason: typeof row.expiration_reason === 'string' ? row.expiration_reason : null,
       settings: {
         allowLateJoin: rawSettings.allowLateJoin !== false,
         lockWhenStarted: Boolean(rawSettings.lockWhenStarted),
@@ -1146,8 +1383,9 @@ export class SupabaseWatchPartyRepository {
       selectedServer: server,
       createdAt: createdIso,
       updatedAt: updatedIso,
-      lastActivityAt: Date.parse(updatedIso) || now,
-      emptySince: participants.length === 0 ? Date.parse(updatedIso) || now : null,
+      lastActivityAt,
+      lastActiveAt,
+      emptySince: participants.length === 0 ? lastActiveAt || now : null,
       expiresAt: Number.isFinite(expiresAt) ? expiresAt : now + env.roomTtlMs
     };
   }
