@@ -249,7 +249,7 @@ export class CleanupService {
         storeRooms.some((sr) => sr.id === room.id);
 
       // Protect active rooms: never expire solely because playback is paused when participants remain
-      if (activeParticipants > 0 && !isTtlExpired) {
+      if (activeParticipants > 0) {
         continue;
       }
 
