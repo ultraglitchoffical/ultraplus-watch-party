@@ -18,6 +18,7 @@ export interface PlaybackCommandInput {
   roomId: string;
   action: 'play' | 'pause' | 'seek' | 'sync' | 'heartbeat' | 'buffer' | 'episode_change';
   time: number;
+  duration?: number;
   playbackRate?: number;
   seasonNumber?: number;
   episodeNumber?: number;
@@ -29,6 +30,7 @@ export interface PlaybackSyncEventPayload {
   roomId: string;
   action: 'play' | 'pause' | 'seek' | 'sync' | 'heartbeat' | 'buffer' | 'episode_change';
   time: number;
+  duration?: number;
   playbackRate: number;
   seasonNumber?: number;
   episodeNumber?: number;
@@ -63,6 +65,7 @@ export interface WebRTCMediaStatePayload {
   roomId: string;
   isMuted: boolean;
   isCameraOn: boolean;
+  isScreenSharing?: boolean;
   isSpeaking?: boolean;
 }
 
@@ -85,6 +88,7 @@ export interface ServerToClientEvents {
   'room:rejected': (payload: { roomId: string; reason: string }) => void;
   'room:ended': (payload: { roomId: string; reason: string }) => void;
   'directory:public_rooms': (rooms: WatchPartyPublicSummary[]) => void;
+  'directory:summary': (summary: { totalRoomsOnline: number; totalPeopleWatching: number }) => void;
   'webrtc:offer': (payload: { roomId: string; fromParticipantId: string; targetParticipantId: string; sdp: unknown }) => void;
   'webrtc:answer': (payload: { roomId: string; fromParticipantId: string; targetParticipantId: string; sdp: unknown }) => void;
   'webrtc:ice': (payload: { roomId: string; fromParticipantId: string; targetParticipantId: string; candidate: unknown }) => void;
@@ -93,6 +97,7 @@ export interface ServerToClientEvents {
     participantId: string;
     isMuted: boolean;
     isCameraOn: boolean;
+    isScreenSharing: boolean;
     isSpeaking: boolean;
     micAllowedByHost: boolean;
     cameraAllowedByHost: boolean;
